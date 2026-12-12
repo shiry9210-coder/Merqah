@@ -27,9 +27,10 @@ export async function processNextAvailableJobs(maxJobs = 5): Promise<number> {
   }
   isRunningLoop = true;
   let processed = 0;
+  const leaseSeconds = process.env.VERCEL === '1' ? 65 : 180;
   try {
     for (let i = 0; i < maxJobs; i++) {
-      const job = await mirqahStore.claimNextIngestionJob(WORKER_ID, 180);
+      const job = await mirqahStore.claimNextIngestionJob(WORKER_ID, leaseSeconds);
       if (!job || !job.leaseToken) break;
       processed += 1;
       await runJobPipeline(job.ownerId, job.id, job.sourceId, job.leaseToken, job.currentStage);
@@ -73,6 +74,17 @@ async function runJobPipeline(
 
       if (existingChunks.length === 0) {
         const payload = mirqahStore.getPendingJobPayload(sourceId);
+        if (!payload?.fileBuffer && !payload?.rawText) {
+          await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'failed' }, 'system_worker');
+          await mirqahStore.finalizeIngestionTurn(
+            ownerId,
+            jobId,
+            leaseToken,
+            'failed',
+            'انقطعت بيانات الرفع المؤقتة قبل استخراج النص. يرجى حذف هذا المصدر من المكتبة وإعادة رفعه الآن ليُستخرج نصّه فورًا.'
+          );
+          return;
+        }
         const extracted = await extractDocumentContent({
           buffer: payload?.fileBuffer,
           rawText: payload?.rawText,
@@ -211,8 +223,9 @@ async function runJobPipeline(
     if (stage === 'embed' || stage === 'chunk') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'embedding' }, 'system_worker');
       const missingChunks = await mirqahStore.getUnembeddedChunks(ownerId, sourceId);
-      // Cap per-turn embeddings for responsive preview execution
-      const batch = missingChunks.slice(0, 18);
+      // Cap per-turn embeddings so serverless functions (Vercel) always complete well within timeout
+      const maxEmbedsPerTurn = process.env.VERCEL === '1' ? 6 : 18;
+      const batch = missingChunks.slice(0, maxEmbedsPerTurn);
       for (let idx = 0; idx < batch.length; idx++) {
         const ch = batch[idx];
         const vec = await embedTextThroughGateway({

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Upload, FileText, ShieldAlert } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { extractFileInBrowser, splitSegmentsIntoPayloadBatches } from '../lib/clientExtractor';
 import type {
   AcademicNode,
   CollectionRecord,
@@ -44,6 +45,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [selectedCollectionIds, setSelectedCollectionIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [progressText, setProgressText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -55,6 +57,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setProgressText(null);
     setSubmitting(true);
 
     try {
@@ -64,31 +67,149 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
           setSubmitting(false);
           return;
         }
-        const formData = new FormData();
-        files.forEach((f) => formData.append('files', f));
-        if (title.trim()) formData.append('title', title.trim());
-        if (author.trim()) formData.append('author', author.trim());
-        if (publisher.trim()) formData.append('publisher', publisher.trim());
-        if (seriesId) formData.append('seriesId', seriesId);
-        if (volumeNumber) formData.append('volumeNumber', volumeNumber);
-        if (volumeLabel.trim()) formData.append('volumeLabel', volumeLabel.trim());
-        formData.append('privacyMode', privacyMode);
-        if (selectedNodeIds.length) formData.append('academicNodeIds', selectedNodeIds.join(','));
-        if (selectedCollectionIds.length) formData.append('collectionIds', selectedCollectionIds.join(','));
-        if (tagsText.trim()) formData.append('tags', tagsText.trim());
 
-        const res = await apiRequest<{
-          createdCount: number;
-          skippedDuplicates: Array<{ filename: string; existingTitle: string }>;
-        }>('/api/library/sources/upload', { method: 'POST', formData });
+        const tagNames = tagsText
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const parsedVolumeNumber = volumeNumber && Number(volumeNumber) > 0 ? Number(volumeNumber) : null;
 
-        if (res.skippedDuplicates.length > 0 && res.createdCount === 0) {
+        let totalCreated = 0;
+        const skippedDuplicates: Array<{ filename: string; existingTitle: string }> = [];
+        const binaryFallbackFiles: File[] = [];
+
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const extracted = await extractFileInBrowser(
+            file,
+            {
+              volumeNumber: parsedVolumeNumber,
+              volumeLabel: volumeLabel.trim() || null,
+              isAr,
+            },
+            (msg) => setProgressText(files.length > 1 ? `(${i + 1}/${files.length}) ${msg}` : msg)
+          );
+
+          if (extracted.kind === 'error') {
+            throw new Error(isAr ? extracted.messageAr : extracted.messageEn);
+          }
+
+          if (extracted.kind === 'binary_upload') {
+            binaryFallbackFiles.push(extracted.file);
+            continue;
+          }
+
+          if (extracted.segments.length === 0) {
+            throw new Error(
+              isAr
+                ? `لم يُعثر على نص قابل للاستخراج داخل الملف: ${file.name}`
+                : `No extractable text found in ${file.name}`
+            );
+          }
+
+          const batches = splitSegmentsIntoPayloadBatches(extracted.segments);
+          const safeName = file.name.replace(/\.[^/.]+$/, '').trim() || 'مصدر بدون عنوان';
+          const customTitle = files.length === 1 && title.trim() ? title.trim() : safeName;
+
+          setProgressText(
+            isAr
+              ? batches.length > 1
+                ? `جاري حفظ "${customTitle}" على دفعات (1/${batches.length})...`
+                : `جاري حفظ "${customTitle}" وفهرسته...`
+              : `Uploading "${customTitle}"...`
+          );
+
+          const firstRes = await apiRequest<{
+            duplicate?: boolean;
+            existingTitle?: string;
+            source?: { id: string };
+          }>('/api/library/sources/import-extracted', {
+            method: 'POST',
+            body: {
+              title: customTitle,
+              originalFilename: file.name,
+              mimeType: file.type || null,
+              fileSizeBytes: file.size,
+              sha256Hash: extracted.sha256Hash,
+              sourceType: extracted.sourceType,
+              totalPages: extracted.totalPages,
+              author: author.trim() || null,
+              publisher: publisher.trim() || null,
+              seriesId: seriesId || null,
+              volumeNumber: parsedVolumeNumber,
+              volumeLabel: volumeLabel.trim() || null,
+              privacyMode,
+              academicNodeIds: selectedNodeIds,
+              collectionIds: selectedCollectionIds,
+              tagNames,
+              segments: batches[0],
+              toc: extracted.toc,
+              finalize: batches.length === 1,
+            },
+          });
+
+          if (firstRes.duplicate) {
+            skippedDuplicates.push({
+              filename: file.name,
+              existingTitle: firstRes.existingTitle ?? customTitle,
+            });
+            continue;
+          }
+
+          const createdSourceId = firstRes.source?.id;
+          if (createdSourceId && batches.length > 1) {
+            for (let b = 1; b < batches.length; b++) {
+              const isLast = b === batches.length - 1;
+              setProgressText(
+                isAr
+                  ? `جاري حفظ "${customTitle}" (دفعة ${b + 1}/${batches.length})...`
+                  : `Uploading "${customTitle}" (batch ${b + 1}/${batches.length})...`
+              );
+              await apiRequest(`/api/library/sources/${createdSourceId}/append-segments`, {
+                method: 'POST',
+                body: {
+                  segments: batches[b],
+                  finalize: isLast,
+                },
+              });
+            }
+          }
+          totalCreated += 1;
+        }
+
+        // Upload any images / audio / small scanned PDFs via multipart endpoint
+        if (binaryFallbackFiles.length > 0) {
+          setProgressText(isAr ? 'جاري رفع ملفات الوسائط/الصور للفهرسة...' : 'Uploading media files...');
+          const formData = new FormData();
+          binaryFallbackFiles.forEach((f) => formData.append('files', f));
+          if (title.trim() && files.length === 1) formData.append('title', title.trim());
+          if (author.trim()) formData.append('author', author.trim());
+          if (publisher.trim()) formData.append('publisher', publisher.trim());
+          if (seriesId) formData.append('seriesId', seriesId);
+          if (volumeNumber) formData.append('volumeNumber', volumeNumber);
+          if (volumeLabel.trim()) formData.append('volumeLabel', volumeLabel.trim());
+          formData.append('privacyMode', privacyMode);
+          if (selectedNodeIds.length) formData.append('academicNodeIds', selectedNodeIds.join(','));
+          if (selectedCollectionIds.length) formData.append('collectionIds', selectedCollectionIds.join(','));
+          if (tagsText.trim()) formData.append('tags', tagsText.trim());
+
+          const binRes = await apiRequest<{
+            createdCount: number;
+            skippedDuplicates: Array<{ filename: string; existingTitle: string }>;
+          }>('/api/library/sources/upload', { method: 'POST', formData });
+
+          totalCreated += binRes.createdCount;
+          skippedDuplicates.push(...binRes.skippedDuplicates);
+        }
+
+        if (skippedDuplicates.length > 0 && totalCreated === 0) {
           setError(
             isAr
-              ? `تم تخطي الملفات المكررة مسبقًا (SHA-256): ${res.skippedDuplicates.map((d) => d.existingTitle).join('، ')}`
-              : `Skipped duplicate files (SHA-256): ${res.skippedDuplicates.map((d) => d.existingTitle).join(', ')}`
+              ? `تم تخطي الملفات المكررة مسبقًا (SHA-256): ${skippedDuplicates.map((d) => d.existingTitle).join('، ')}`
+              : `Skipped duplicate files (SHA-256): ${skippedDuplicates.map((d) => d.existingTitle).join(', ')}`
           );
           setSubmitting(false);
+          setProgressText(null);
           return;
         }
 
@@ -124,6 +245,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
       setError(err instanceof Error ? err.message : 'تعذر إضافة المصدر');
     } finally {
       setSubmitting(false);
+      setProgressText(null);
     }
   };
 
@@ -214,8 +336,8 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                       ? `تم اختيار ${files.length} ملف(ات)`
                       : `${files.length} file(s) selected`
                     : isAr
-                      ? 'اضغط لاختيار ملف واحد أو دفعة ملفات (يفضّل أقل من 4MB على Vercel)'
-                      : 'Click to select single or batch files (max 4MB on Vercel, 25MB local)'}
+                      ? 'اضغط لاختيار كتاب أو ملف أو دفعة ملفات (يدعم كتب PDF/DOCX/PPTX/EPUB الكبيرة حتى 100MB+)'
+                      : 'Click to select books or files (supports large PDF/DOCX/PPTX/EPUB up to 100MB+)'}
                 </p>
                 {files.length > 0 && (
                   <p className="text-xs text-[var(--ink-secondary)] mt-1 truncate">
@@ -489,6 +611,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             </div>
           </div>
 
+          {progressText && (
+            <div className="p-3 rounded-md bg-[var(--accent-emerald-soft)] border border-[var(--accent-emerald)]/25 text-xs text-[var(--accent-emerald)] font-medium">
+              {progressText}
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/30 text-sm text-[var(--status-danger)]">
               {error}
@@ -509,9 +637,13 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
               className="px-5 py-2 text-sm font-medium rounded-md bg-[var(--accent-emerald)] hover:bg-[var(--accent-emerald-hover)] text-white disabled:opacity-60 cursor-pointer"
             >
               {submitting
-                ? isAr
-                  ? 'جاري الرفع والجدولة...'
-                  : 'Uploading & Enqueueing...'
+                ? progressText
+                  ? isAr
+                    ? 'جاري المعالجة...'
+                    : 'Processing...'
+                  : isAr
+                    ? 'جاري الرفع والجدولة...'
+                    : 'Uploading & Enqueueing...'
                 : isAr
                   ? 'حفظ وإدراج في طابور المعالجة'
                   : 'Save & Enqueue'}

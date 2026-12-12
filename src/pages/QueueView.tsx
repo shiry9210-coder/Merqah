@@ -19,6 +19,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const [jobs, setJobs] = useState<IngestionJob[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningWorker, setRunningWorker] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadJobs = async () => {
@@ -68,10 +69,24 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const handleTriggerWorker = async () => {
     setRunningWorker(true);
     setError(null);
+    setNotice(null);
     try {
-      await apiRequest('/api/jobs/run', { method: 'POST' });
+      const res = await apiRequest<{ processed: number }>('/api/jobs/run', { method: 'POST' });
       await loadJobs();
       await onRefreshGlobal();
+      if (res.processed === 0) {
+        setNotice(
+          isAr
+            ? 'لا توجد مهام في الانتظار حاليًا. إذا كانت هناك مهمة متوقفة عند 0% من رفع قديم، اضغطي «إيقاف مؤقت» ثم «استئناف» أو احذفي المصدر وأعيدي رفعه.'
+            : 'No queued jobs ready right now. If an older job is stuck at 0%, pause and resume it or re-upload the source.'
+        );
+      } else {
+        setNotice(
+          isAr
+            ? `تمت معالجة ${res.processed} مهمة بنجاح.`
+            : `Processed ${res.processed} job(s).`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تشغيل المعالج');
     } finally {
@@ -119,6 +134,12 @@ export const QueueView: React.FC<QueueViewProps> = ({
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div className="p-3 rounded-md bg-[var(--accent-emerald-soft)] text-xs text-[var(--accent-emerald)]">
+          {notice}
+        </div>
+      )}
 
       {error && (
         <div className="p-3 rounded-md bg-[var(--status-danger-soft)] text-sm text-[var(--status-danger)]">

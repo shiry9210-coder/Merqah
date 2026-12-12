@@ -11,7 +11,7 @@ import {
 } from '../auth/authService.js';
 import { activeStore as mirqahStore } from '../store/store.js';
 import { objectStorage } from '../storage/objectStoragePort.js';
-import { sha256Buffer, validateSafeExternalUrl } from '../utils/arabic.js';
+import { chunkSegments, sha256Buffer, validateSafeExternalUrl } from '../utils/arabic.js';
 import { processNextAvailableJobs, triggerWorkerSoon } from '../worker/ingestionWorker.js';
 import { AiGatewayError, embedTextThroughGateway } from '../ai/aiGateway.js';
 import { getGeminiApiKey } from '../ai/geminiClient.js';
@@ -626,10 +626,25 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
       tagNames: body.tagNames,
     });
 
-    mirqahStore.setPendingJobPayload(src.id, {
-      rawText: body.rawText,
-      mimeType: 'text/plain',
-    });
+    // Persist chunks immediately to PostgreSQL so text is never lost across serverless invocations
+    const manualPages = body.rawText
+      .split(/\n---+\n|\f/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const manualSegments = (manualPages.length ? manualPages : [body.rawText.trim()]).map((text, idx) => ({
+      text,
+      volumeNumber: body.volumeNumber ?? null,
+      volumeLabel: body.volumeLabel ?? null,
+      pageNumberStart: idx + 1,
+      pageNumberEnd: idx + 1,
+      pdfPageIndex: null,
+    }));
+    const manualDrafts = chunkSegments(manualSegments, 1150);
+    if (manualDrafts.length > 0) {
+      await mirqahStore.upsertSourceChunks(ownerId, src.id, manualDrafts);
+      await mirqahStore.updateSource(ownerId, src.id, { totalPages: manualSegments.length }, 'system_worker');
+    }
+
     const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
     if (process.env.VERCEL === '1') {
       await processNextAvailableJobs(1).catch((err) => {
@@ -640,6 +655,179 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
     }
 
     res.status(201).json({ source: src, job });
+  } catch (err) {
+    handleError(err, res);
+  }
+});
+
+const extractedSegmentSchema = z.object({
+  text: z.string().min(1),
+  volumeNumber: z.number().int().positive().nullable().optional(),
+  volumeLabel: z.string().max(80).nullable().optional(),
+  partTitle: z.string().max(200).nullable().optional(),
+  chapterTitle: z.string().max(200).nullable().optional(),
+  sectionTitle: z.string().max(200).nullable().optional(),
+  pageNumberStart: z.number().int().positive().nullable().optional(),
+  pageNumberEnd: z.number().int().positive().nullable().optional(),
+  pdfPageIndex: z.number().int().positive().nullable().optional(),
+});
+
+const extractedTocSchema = z.object({
+  headingLevel: z.number().int().min(1).max(6),
+  title: z.string().min(1).max(240),
+  pageNumberStart: z.number().int().positive().nullable().optional(),
+  pdfPageIndex: z.number().int().positive().nullable().optional(),
+});
+
+const importExtractedSchema = z.object({
+  title: z.string().min(1).max(240),
+  originalFilename: z.string().max(260).nullable().optional(),
+  mimeType: z.string().max(120).nullable().optional(),
+  fileSizeBytes: z.number().int().nonnegative().nullable().optional(),
+  sha256Hash: z.string().min(8).max(128),
+  sourceType: z
+    .enum(['book', 'volume', 'article', 'slides', 'document', 'video_link', 'manual_entry', 'image_scan', 'audio_lecture'])
+    .default('document'),
+  totalPages: z.number().int().positive().nullable().optional(),
+  author: z.string().max(160).nullable().optional(),
+  publisher: z.string().max(160).nullable().optional(),
+  seriesId: z.string().uuid().nullable().optional(),
+  volumeNumber: z.number().int().positive().nullable().optional(),
+  volumeLabel: z.string().max(80).nullable().optional(),
+  privacyMode: z.enum(['standard', 'local_only_no_ai']).default('standard'),
+  academicNodeIds: z.array(z.string().uuid()).optional(),
+  collectionIds: z.array(z.string().uuid()).optional(),
+  tagNames: z.array(z.string().max(60)).optional(),
+  segments: z.array(extractedSegmentSchema).min(1),
+  toc: z.array(extractedTocSchema).max(120).optional(),
+  finalize: z.boolean().default(true),
+});
+
+router.post('/library/sources/import-extracted', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const body = importExtractedSchema.parse(req.body);
+    const ownerId = req.verifiedUserId!;
+
+    const existingDup = await mirqahStore.findSourceBySha256(ownerId, body.sha256Hash);
+    if (existingDup) {
+      res.status(200).json({
+        duplicate: true,
+        existingSourceId: existingDup.id,
+        existingTitle: existingDup.title,
+      });
+      return;
+    }
+
+    const src = await mirqahStore.createSource(ownerId, {
+      title: body.title.trim(),
+      author: body.author ?? null,
+      publisher: body.publisher ?? null,
+      seriesId: body.seriesId ?? null,
+      volumeNumber: body.volumeNumber ?? null,
+      volumeLabel: body.volumeLabel ?? null,
+      sourceType: body.sourceType,
+      originalFilename: body.originalFilename ?? null,
+      mimeType: body.mimeType ?? null,
+      fileSizeBytes: body.fileSizeBytes ?? null,
+      sha256Hash: body.sha256Hash,
+      privacyMode: body.privacyMode,
+      academicNodeIds: body.academicNodeIds,
+      collectionIds: body.collectionIds,
+      tagNames: body.tagNames,
+    });
+
+    if (body.totalPages) {
+      await mirqahStore.updateSource(ownerId, src.id, { totalPages: body.totalPages }, 'system_worker');
+    }
+
+    if (body.toc && body.toc.length > 0) {
+      await mirqahStore.replaceSourceToc(
+        ownerId,
+        src.id,
+        body.toc.map((t) => ({
+          headingLevel: t.headingLevel,
+          title: t.title,
+          pageNumberStart: t.pageNumberStart ?? null,
+          pdfPageIndex: t.pdfPageIndex ?? null,
+        }))
+      );
+    }
+
+    const drafts = chunkSegments(body.segments, 1150);
+    if (drafts.length > 0) {
+      await mirqahStore.upsertSourceChunks(ownerId, src.id, drafts);
+    }
+
+    let job = null;
+    if (body.finalize) {
+      job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
+      if (process.env.VERCEL === '1') {
+        await processNextAvailableJobs(1).catch((err) => {
+          console.error('Vercel inline extracted ingestion warning:', err instanceof Error ? err.message : err);
+        });
+      } else {
+        triggerWorkerSoon();
+      }
+    }
+
+    res.status(201).json({
+      duplicate: false,
+      source: src,
+      chunksCreated: drafts.length,
+      job,
+    });
+  } catch (err) {
+    handleError(err, res);
+  }
+});
+
+router.post('/library/sources/:id/append-segments', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const schema = z.object({
+      segments: z.array(extractedSegmentSchema).min(1),
+      finalize: z.boolean().default(false),
+    });
+    const body = schema.parse(req.body);
+    const ownerId = req.verifiedUserId!;
+    const sourceId = req.params.id;
+
+    const src = await mirqahStore.getSourceById(ownerId, sourceId);
+    if (!src) {
+      res.status(404).json({ error: 'المصدر غير موجود' });
+      return;
+    }
+
+    const existingChunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
+    const nextChunkIndex =
+      existingChunks.length > 0
+        ? Math.max(...existingChunks.map((c) => c.chunkIndex)) + 1
+        : 0;
+
+    const drafts = chunkSegments(body.segments, 1150).map((d, idx) => ({
+      ...d,
+      chunkIndex: nextChunkIndex + idx,
+    }));
+    if (drafts.length > 0) {
+      await mirqahStore.upsertSourceChunks(ownerId, sourceId, drafts);
+    }
+
+    let job = null;
+    if (body.finalize) {
+      job = await mirqahStore.enqueueIngestionJob(ownerId, sourceId, null);
+      if (process.env.VERCEL === '1') {
+        await processNextAvailableJobs(1).catch((err) => {
+          console.error('Vercel inline append ingestion warning:', err instanceof Error ? err.message : err);
+        });
+      } else {
+        triggerWorkerSoon();
+      }
+    }
+
+    res.status(200).json({
+      chunksAppended: drafts.length,
+      totalChunks: existingChunks.length + drafts.length,
+      job,
+    });
   } catch (err) {
     handleError(err, res);
   }
@@ -726,7 +914,8 @@ router.get('/jobs', requireAuth, async (req: AuthenticatedRequest, res) => {
 
 router.post('/jobs/run', requireAuth, async (_req: AuthenticatedRequest, res) => {
   try {
-    const processed = await processNextAvailableJobs(3);
+    const maxJobs = process.env.VERCEL === '1' ? 1 : 3;
+    const processed = await processNextAvailableJobs(maxJobs);
     res.json({ processed });
   } catch (err) {
     handleError(err, res);
@@ -742,7 +931,13 @@ router.post('/jobs/:id/:action', requireAuth, async (req: AuthenticatedRequest, 
     }
     const job = await mirqahStore.controlIngestionJob(req.verifiedUserId!, String(req.params.id), action);
     if (action === 'resume' || action === 'retry') {
-      triggerWorkerSoon();
+      if (process.env.VERCEL === '1') {
+        await processNextAvailableJobs(1).catch((err) => {
+          console.error('Vercel inline job action warning:', err instanceof Error ? err.message : err);
+        });
+      } else {
+        triggerWorkerSoon();
+      }
     }
     res.json({ job });
   } catch (err) {
