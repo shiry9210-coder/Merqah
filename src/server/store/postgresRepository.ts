@@ -1722,17 +1722,17 @@ export class PostgresMirqahStore {
         'DELETE FROM source_toc_entries WHERE owner_id = app_current_user_id() AND source_id = $1::uuid',
         [sourceId]
       );
+      if (entries.length === 0) return [];
       const inserted: SourceTocEntry[] = [];
-      for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        const res = await client.query<Record<string, unknown>>(
-          `INSERT INTO source_toc_entries (
-             owner_id, source_id, heading_level, title, volume_number,
-             page_number_start, page_number_end, pdf_page_index, start_time_ms, end_time_ms, sort_order
-           ) VALUES (app_current_user_id(), $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-           RETURNING *`,
-          [
-            sourceId,
+      const BATCH_SIZE = 50;
+      for (let start = 0; start < entries.length; start += BATCH_SIZE) {
+        const slice = entries.slice(start, start + BATCH_SIZE);
+        const valuesSql: string[] = [];
+        const params: unknown[] = [sourceId];
+        for (let j = 0; j < slice.length; j++) {
+          const e = slice[j];
+          const base = params.length;
+          params.push(
             Math.min(6, Math.max(1, e.headingLevel)),
             e.title.trim(),
             e.volumeNumber ?? null,
@@ -1741,25 +1741,37 @@ export class PostgresMirqahStore {
             e.pdfPageIndex != null && e.pdfPageIndex >= 1 ? e.pdfPageIndex : null,
             e.startTimeMs ?? null,
             e.endTimeMs ?? null,
-            i,
-          ]
+            start + j
+          );
+          valuesSql.push(
+            `(app_current_user_id(), $1::uuid, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9})`
+          );
+        }
+        const res = await client.query<Record<string, unknown>>(
+          `INSERT INTO source_toc_entries (
+             owner_id, source_id, heading_level, title, volume_number,
+             page_number_start, page_number_end, pdf_page_index, start_time_ms, end_time_ms, sort_order
+           ) VALUES ${valuesSql.join(', ')}
+           RETURNING *`,
+          params
         );
-        const r = res.rows[0];
-        inserted.push({
-          id: String(r.id),
-          ownerId: String(r.owner_id),
-          sourceId: String(r.source_id),
-          parentTocId: null,
-          headingLevel: Number(r.heading_level),
-          title: String(r.title),
-          volumeNumber: toNumOrNull(r.volume_number),
-          pageNumberStart: toNumOrNull(r.page_number_start),
-          pageNumberEnd: toNumOrNull(r.page_number_end),
-          pdfPageIndex: toNumOrNull(r.pdf_page_index),
-          startTimeMs: toNumOrNull(r.start_time_ms),
-          endTimeMs: toNumOrNull(r.end_time_ms),
-          sortOrder: Number(r.sort_order),
-        });
+        for (const r of res.rows) {
+          inserted.push({
+            id: String(r.id),
+            ownerId: String(r.owner_id),
+            sourceId: String(r.source_id),
+            parentTocId: null,
+            headingLevel: Number(r.heading_level),
+            title: String(r.title),
+            volumeNumber: toNumOrNull(r.volume_number),
+            pageNumberStart: toNumOrNull(r.page_number_start),
+            pageNumberEnd: toNumOrNull(r.page_number_end),
+            pdfPageIndex: toNumOrNull(r.pdf_page_index),
+            startTimeMs: toNumOrNull(r.start_time_ms),
+            endTimeMs: toNumOrNull(r.end_time_ms),
+            sortOrder: Number(r.sort_order),
+          });
+        }
       }
       return inserted;
     });
@@ -1770,37 +1782,17 @@ export class PostgresMirqahStore {
     sourceId: string,
     drafts: ChunkDraft[]
   ): Promise<SourceChunk[]> {
+    if (drafts.length === 0) return [];
     return withUserTransaction(ownerId, 'app', async ({ client }) => {
       const results: SourceChunk[] = [];
-      for (const d of drafts) {
-        const res = await client.query<Record<string, unknown>>(
-          `INSERT INTO source_chunks (
-             owner_id, source_id, chunk_index, volume_number, volume_label,
-             part_title, chapter_title, section_title, page_number_start, page_number_end,
-             pdf_page_index, paragraph_index, char_offset_start, char_offset_end,
-             start_time_ms, end_time_ms, locator_display, original_text, normalized_text, token_count,
-             quality_score, quality_flags, extraction_method
-           ) VALUES (
-             app_current_user_id(), $1::uuid, $2, $3, $4,
-             $5, $6, $7, $8, $9,
-             $10, $11, $12, $13,
-             $14, $15, $16, $17, $18, $19,
-             $20, $21::jsonb, $22
-           )
-           ON CONFLICT (owner_id, source_id, chunk_index) DO UPDATE SET
-             page_number_start = EXCLUDED.page_number_start,
-             page_number_end   = EXCLUDED.page_number_end,
-             pdf_page_index    = EXCLUDED.pdf_page_index,
-             locator_display   = EXCLUDED.locator_display,
-             original_text     = EXCLUDED.original_text,
-             normalized_text   = EXCLUDED.normalized_text,
-             token_count       = EXCLUDED.token_count,
-             quality_score     = EXCLUDED.quality_score,
-             quality_flags     = EXCLUDED.quality_flags,
-             extraction_method = EXCLUDED.extraction_method
-           RETURNING *`,
-          [
-            sourceId,
+      const BATCH_SIZE = 50;
+      for (let start = 0; start < drafts.length; start += BATCH_SIZE) {
+        const slice = drafts.slice(start, start + BATCH_SIZE);
+        const valuesSql: string[] = [];
+        const params: unknown[] = [sourceId];
+        for (const d of slice) {
+          const base = params.length;
+          params.push(
             d.chunkIndex,
             d.volumeNumber ?? null,
             d.volumeLabel ?? null,
@@ -1821,10 +1813,37 @@ export class PostgresMirqahStore {
             d.tokenCount,
             d.qualityScore,
             JSON.stringify(d.qualityFlags ?? []),
-            d.extractionMethod ?? 'text_layer',
-          ]
+            d.extractionMethod ?? 'text_layer'
+          );
+          valuesSql.push(
+            `(app_current_user_id(), $1::uuid, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}::jsonb, $${base + 21})`
+          );
+        }
+        const res = await client.query<Record<string, unknown>>(
+          `INSERT INTO source_chunks (
+             owner_id, source_id, chunk_index, volume_number, volume_label,
+             part_title, chapter_title, section_title, page_number_start, page_number_end,
+             pdf_page_index, paragraph_index, char_offset_start, char_offset_end,
+             start_time_ms, end_time_ms, locator_display, original_text, normalized_text, token_count,
+             quality_score, quality_flags, extraction_method
+           ) VALUES ${valuesSql.join(', ')}
+           ON CONFLICT (owner_id, source_id, chunk_index) DO UPDATE SET
+             page_number_start = EXCLUDED.page_number_start,
+             page_number_end   = EXCLUDED.page_number_end,
+             pdf_page_index    = EXCLUDED.pdf_page_index,
+             locator_display   = EXCLUDED.locator_display,
+             original_text     = EXCLUDED.original_text,
+             normalized_text   = EXCLUDED.normalized_text,
+             token_count       = EXCLUDED.token_count,
+             quality_score     = EXCLUDED.quality_score,
+             quality_flags     = EXCLUDED.quality_flags,
+             extraction_method = EXCLUDED.extraction_method
+           RETURNING *`,
+          params
         );
-        results.push(mapChunkRow(res.rows[0]));
+        for (const row of res.rows) {
+          results.push(mapChunkRow(row));
+        }
       }
       return results;
     });

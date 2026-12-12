@@ -26,6 +26,7 @@ export async function apiRequest<T>(
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
     formData?: FormData;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -37,7 +38,7 @@ export async function apiRequest<T>(
   }
 
   const controller = new AbortController();
-  const timeoutMs = options.formData ? 55_000 : 45_000;
+  const timeoutMs = options.timeoutMs ?? 58_000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   let res: Response;

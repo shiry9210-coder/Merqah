@@ -721,11 +721,7 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
     }
 
     const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
-    if (process.env.VERCEL === '1') {
-      await processNextAvailableJobs(1).catch((err) => {
-        console.error('Vercel inline manual ingestion warning:', err instanceof Error ? err.message : err);
-      });
-    } else {
+    if (process.env.VERCEL !== '1') {
       triggerWorkerSoon();
     }
 
@@ -893,11 +889,9 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
     let job = null;
     if (body.finalize) {
       job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
-      if (process.env.VERCEL === '1') {
-        await processNextAvailableJobs(1).catch((err) => {
-          console.error('Vercel inline extracted ingestion warning:', err instanceof Error ? err.message : err);
-        });
-      } else {
+      // Chunks are already persisted in Postgres — return immediately so Vercel never times out during upload;
+      // the client triggers /api/jobs/run right after upload completes.
+      if (process.env.VERCEL !== '1') {
         triggerWorkerSoon();
       }
     }
@@ -955,11 +949,7 @@ router.post('/library/sources/:id/append-segments', requireAuth, async (req: Aut
     let job = null;
     if (body.finalize) {
       job = await mirqahStore.enqueueIngestionJob(ownerId, sourceId, null);
-      if (process.env.VERCEL === '1') {
-        await processNextAvailableJobs(1).catch((err) => {
-          console.error('Vercel inline append ingestion warning:', err instanceof Error ? err.message : err);
-        });
-      } else {
+      if (process.env.VERCEL !== '1') {
         triggerWorkerSoon();
       }
     }

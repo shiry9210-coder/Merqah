@@ -608,12 +608,12 @@ export async function extractFileInBrowser(
 }
 
 /**
- * Splits extracted segments into compact JSON batches (~450K chars / < 1.5 MB UTF-8 each)
- * so even massive 1,000+ page books never hit Vercel's 4.5 MB serverless body limit.
+ * Splits extracted segments into compact JSON batches (~220K chars / < 800 KB UTF-8 each)
+ * so even massive 1,000+ page books upload quickly on mobile connections and never hit Vercel limits.
  */
 export function splitSegmentsIntoPayloadBatches(
   segments: ExtractedPageSegment[],
-  maxCharsPerBatch = 450_000
+  maxCharsPerBatch = 220_000
 ): ExtractedPageSegment[][] {
   if (segments.length === 0) return [];
   const batches: ExtractedPageSegment[][] = [];

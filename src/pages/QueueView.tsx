@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, RotateCcw, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { JOB_STATUS_LABELS, STAGE_LABELS } from '../i18n/messages';
@@ -23,6 +23,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
   const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null);
+  const autoWorkerBusyRef = useRef(false);
 
   const loadJobs = async () => {
     setLoading(true);
@@ -43,17 +44,38 @@ export const QueueView: React.FC<QueueViewProps> = ({
   useEffect(() => {
     const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
     if (!hasActive) return;
+
+    // On serverless hosts (Vercel), kick off queued jobs automatically while user watches the queue
+    const hasQueued = jobs.some((j) => j.status === 'queued');
+    if (hasQueued && !autoWorkerBusyRef.current) {
+      autoWorkerBusyRef.current = true;
+      void apiRequest('/api/jobs/run', { method: 'POST' })
+        .catch(() => {})
+        .finally(() => {
+          autoWorkerBusyRef.current = false;
+        });
+    }
+
     const timer = setInterval(() => {
       void apiRequest<{ jobs: IngestionJob[] }>('/api/jobs')
         .then((res) => {
           setJobs(res.jobs);
+          const stillQueued = res.jobs.some((j) => j.status === 'queued');
+          if (stillQueued && !autoWorkerBusyRef.current) {
+            autoWorkerBusyRef.current = true;
+            void apiRequest('/api/jobs/run', { method: 'POST' })
+              .catch(() => {})
+              .finally(() => {
+                autoWorkerBusyRef.current = false;
+              });
+          }
           const stillActive = res.jobs.some((j) => j.status === 'queued' || j.status === 'running');
           if (!stillActive) {
             void onRefreshGlobal();
           }
         })
         .catch(() => {});
-    }, 3000);
+    }, 3500);
     return () => clearInterval(timer);
   }, [jobs, onRefreshGlobal]);
 
