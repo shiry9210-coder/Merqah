@@ -69,32 +69,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     );
   }
 
+  const quota = data.quotaSnapshot ?? {
+    dailyRequestsUsed: 0,
+    dailyRequestLimit: 0,
+    dailyTokensUsed: 0,
+    dailyTokenLimit: 0,
+    uncertainHoldCount: 0,
+  };
+  const recentSources = data.recentSources ?? [];
+  const topTopics = data.topTopics ?? [];
+  const activeJobs = data.activeJobs ?? [];
+
   const kpis = [
     {
       label: isAr ? 'المصادر المفهرسة' : 'Indexed Sources',
-      value: data.stats.totalSources,
-      sub: isAr ? `${data.stats.awaitingReviewCount} بانتظار المراجعة` : `${data.stats.awaitingReviewCount} awaiting review`,
+      value: data.stats?.totalSources ?? 0,
+      sub: isAr
+        ? `${data.stats?.awaitingReviewCount ?? 0} بانتظار المراجعة`
+        : `${data.stats?.awaitingReviewCount ?? 0} awaiting review`,
       icon: BookOpen,
       onClick: () => onNavigate('library'),
     },
     {
       label: isAr ? 'المقاطع الموثقة' : 'Documented Chunks',
-      value: data.stats.totalChunks,
+      value: data.stats?.totalChunks ?? 0,
       sub: isAr ? 'موثقة بالصفحة والموضع' : 'Exact page/time locators',
       icon: FileText,
       onClick: () => onNavigate('search'),
     },
     {
       label: isAr ? 'الموضوعات والعلاقات' : 'Topics & Edges',
-      value: data.stats.totalTopics,
-      sub: isAr ? `${data.stats.totalEdges} علاقة موثقة بدليل` : `${data.stats.totalEdges} evidence-backed edges`,
+      value: data.stats?.totalTopics ?? 0,
+      sub: isAr
+        ? `${data.stats?.totalEdges ?? 0} علاقة موثقة بدليل`
+        : `${data.stats?.totalEdges ?? 0} evidence-backed edges`,
       icon: Network,
       onClick: () => onNavigate('knowledge'),
     },
     {
       label: isAr ? 'استهلاك AI اليوم' : 'AI Requests Today',
-      value: `${data.quotaSnapshot.dailyRequestsUsed}/${data.quotaSnapshot.dailyRequestLimit}`,
-      sub: `${data.quotaSnapshot.dailyTokensUsed.toLocaleString()} ${isAr ? 'رمز' : 'tokens'}`,
+      value: `${quota.dailyRequestsUsed}/${quota.dailyRequestLimit}`,
+      sub: `${quota.dailyTokensUsed.toLocaleString()} ${isAr ? 'رمز' : 'tokens'}`,
       icon: Layers,
       onClick: () => onNavigate('usage'),
     },
@@ -177,13 +192,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
 
-          {data.recentSources.length === 0 ? (
+          {recentSources.length === 0 ? (
             <div className="p-8 text-center text-sm text-[var(--ink-muted)]">
               {isAr ? 'لا توجد مصادر بعد.' : 'No sources yet.'}
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-subtle)]">
-              {data.recentSources.map((src) => (
+              {recentSources.map((src) => (
                 <button
                   key={src.id}
                   type="button"
@@ -257,13 +272,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {isAr ? 'الشبكة المعرفية' : 'Open Graph'}
               </button>
             </div>
-            {data.topTopics.length === 0 ? (
+            {topTopics.length === 0 ? (
               <div className="p-6 text-center text-sm text-[var(--ink-muted)]">
                 {isAr ? 'ستظهر الموضوعات هنا بعد تحليل المصادر.' : 'Topics will appear after indexing.'}
               </div>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)]">
-                {data.topTopics.map((topic) => (
+                {topTopics.map((topic) => (
                   <button
                     key={topic.id}
                     type="button"
@@ -306,7 +321,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {isAr ? 'إدارة الطابور' : 'Manage'}
               </button>
             </div>
-            {data.activeJobs.length === 0 ? (
+            {activeJobs.length === 0 ? (
               <div className="px-5 py-5 flex items-center gap-2.5 text-xs text-[var(--ink-secondary)]">
                 <CheckCircle2 className="w-4 h-4 text-[var(--accent-emerald)] shrink-0" />
                 <span>
@@ -317,7 +332,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)]">
-                {data.activeJobs.map((job) => (
+                {activeJobs.map((job) => (
                   <div key={job.id} className="px-5 py-3 space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-[var(--ink-primary)] truncate">

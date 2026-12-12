@@ -48,20 +48,28 @@ export async function apiRequest<T>(
 
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
+  let isJson = false;
   if (text) {
     try {
       parsed = JSON.parse(text) as Record<string, unknown>;
+      isJson = true;
     } catch {
       parsed = { error: text };
     }
+  } else {
+    isJson = true;
   }
 
   if (!res.ok) {
     throw new ApiError(
-      typeof parsed.error === 'string' ? parsed.error : `خطأ في الطلب (${res.status})`,
+      typeof parsed.error === 'string' && isJson ? parsed.error : `خطأ في الطلب (${res.status})`,
       res.status,
       typeof parsed.code === 'string' ? parsed.code : undefined
     );
+  }
+
+  if (!isJson) {
+    throw new ApiError('استجابة غير صالحة من الخادم (تعذر الوصول إلى واجهة البرمجة /api)', 502);
   }
 
   return parsed as T;

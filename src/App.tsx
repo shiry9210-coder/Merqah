@@ -37,7 +37,49 @@ import { UsageAndAuditView } from './pages/UsageAndAuditView';
 
 type NavTab = 'dashboard' | 'library' | 'hierarchy' | 'search' | 'knowledge' | 'queue' | 'usage';
 
-export default function App() {
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMessage: error?.message || 'حدث خطأ غير متوقع أثناء عرض الصفحة' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          dir="rtl"
+          className="min-h-screen bg-[var(--bg-canvas)] text-[var(--ink-primary)] flex items-center justify-center p-6"
+        >
+          <div className="max-w-md w-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl p-6 space-y-4 text-center">
+            <h2 className="font-display text-2xl font-bold text-[var(--status-danger)]">
+              تعذر عرض الواجهة
+            </h2>
+            <p className="text-sm text-[var(--ink-secondary)] leading-relaxed">
+              {this.state.errorMessage}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 text-sm font-medium rounded-md bg-[var(--accent-emerald)] text-white cursor-pointer"
+            >
+              إعادة تحميل التطبيق
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function MirqahApp() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [locale, setLocale] = useState<Locale>('ar');
   const [theme, setTheme] = useState<ThemeMode>('light');
@@ -97,8 +139,8 @@ export default function App() {
 
   useEffect(() => {
     if (user) {
-      setLocale(user.preferredLocale);
-      setTheme(user.preferredTheme);
+      setLocale(user.preferredLocale === 'en' ? 'en' : 'ar');
+      setTheme(user.preferredTheme === 'dark' ? 'dark' : 'light');
       void refreshWorkspace();
     }
   }, [user, refreshWorkspace]);
@@ -403,5 +445,13 @@ export default function App() {
         />
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <MirqahApp />
+    </AppErrorBoundary>
   );
 }

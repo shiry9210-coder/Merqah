@@ -1954,6 +1954,7 @@ export class PostgresMirqahStore {
 
   public async getTopicDetail(ownerId: string, topicId: string): Promise<{
     topic: TopicRecord;
+    subtopics: TopicRecord[];
     mentions: TopicSourceMention[];
     edges: TopicEdge[];
     glossary: ConceptGlossaryItem[];
@@ -1965,6 +1966,24 @@ export class PostgresMirqahStore {
       );
       const tr = tRes.rows[0];
       if (!tr) return null;
+
+      const subRes = await client.query<Record<string, unknown>>(
+        'SELECT * FROM topics WHERE owner_id = app_current_user_id() AND parent_topic_id = $1::uuid ORDER BY canonical_name ASC',
+        [topicId]
+      );
+      const subtopics: TopicRecord[] = subRes.rows.map((r) => ({
+        id: String(r.id),
+        ownerId: String(r.owner_id),
+        parentTopicId: r.parent_topic_id ? String(r.parent_topic_id) : null,
+        canonicalName: String(r.canonical_name),
+        slug: String(r.slug),
+        definition: r.definition ? String(r.definition) : null,
+        groundedSummary: r.grounded_summary ? String(r.grounded_summary) : null,
+        agreementsSummary: r.agreements_summary ? String(r.agreements_summary) : null,
+        differencesSummary: r.differences_summary ? String(r.differences_summary) : null,
+        createdAt: toIso(r.created_at),
+        updatedAt: toIso(r.updated_at),
+      }));
 
       const mRes = await client.query<Record<string, unknown>>(
         `SELECT m.*, s.title AS source_title, s.author AS source_author, s.source_type
@@ -2094,6 +2113,7 @@ export class PostgresMirqahStore {
           mentionCount: activeMentions.length,
           sourceCount: new Set(activeMentions.map((m) => m.sourceId)).size,
         },
+        subtopics,
         mentions,
         edges,
         glossary,
@@ -3515,27 +3535,31 @@ export class PostgresMirqahStore {
       return Number(r.rows[0]?.cnt ?? 0);
     });
 
+    const activeJobs = jobs.filter((j) =>
+      ['queued', 'running', 'paused_quota', 'paused_user', 'paused_privacy', 'needs_reconciliation'].includes(j.status)
+    );
+    const awaitingReviewCount = sources.filter(
+      (s) => s.processingStatus === 'needs_review' || s.reviewStatus === 'pending'
+    ).length;
+
     return {
       stats: {
         totalSources: sources.length,
         totalChunks: chunkCount,
         totalTopics: topics.length,
         totalEdges: graph.edges.length,
-        activeJobsCount: jobs.filter((j) =>
-          ['queued', 'running', 'paused_quota', 'paused_user', 'paused_privacy', 'needs_reconciliation'].includes(j.status)
-        ).length,
-        awaitingReviewCount: sources.filter((s) => s.processingStatus === 'needs_review').length,
+        activeJobsCount: activeJobs.length,
+        awaitingReviewCount,
       },
       recentSources: sources.slice(0, 6),
       topTopics: topics.slice(0, 6),
-      recentJobs: jobs.slice(0, 6),
-      usageSummary: {
+      activeJobs: activeJobs.slice(0, 5),
+      quotaSnapshot: {
         dailyRequestsUsed: usage.windowUtc.dailyRequestsUsed,
         dailyRequestLimit: usage.quota.dailyRequestLimit,
         dailyTokensUsed: usage.windowUtc.dailyTokensUsed,
         dailyTokenLimit: usage.quota.dailyTokenLimit,
         uncertainHoldCount: usage.windowUtc.uncertainHoldCount,
-        allowCloudAi: usage.providerSettings.allowCloudAi,
       },
       engineInfo: this.getEngineInfo(),
     };
