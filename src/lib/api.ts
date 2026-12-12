@@ -36,15 +36,30 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(path, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.formData
-      ? options.formData
-      : options.body !== undefined
-        ? JSON.stringify(options.body)
-        : undefined,
-  });
+  const controller = new AbortController();
+  const timeoutMs = options.formData ? 55_000 : 45_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: options.method ?? 'GET',
+      headers,
+      signal: controller.signal,
+      body: options.formData
+        ? options.formData
+        : options.body !== undefined
+          ? JSON.stringify(options.body)
+          : undefined,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new ApiError('انتهت مهلة الاتصال بالخادم أثناء الرفع — يرجى المحاولة بملف أصغر أو إعادة المحاولة', 504);
+    }
+    throw new ApiError('تعذر الاتصال بالخادم — يرجى التحقق من الإنترنت أو حجم الملف والمحاولة مجددًا', 0);
+  } finally {
+    clearTimeout(timer);
+  }
 
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -61,6 +76,12 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    if (res.status === 413) {
+      throw new ApiError(
+        'حجم الملف أكبر من الحد المسموح به على الاستضافة الحالية (الحد الأقصى على Vercel المجاني 4.5 ميجابايت). جرّبي ملفًا أصغر أو الإدخال النصي.',
+        413
+      );
+    }
     throw new ApiError(
       typeof parsed.error === 'string' && isJson ? parsed.error : `خطأ في الطلب (${res.status})`,
       res.status,

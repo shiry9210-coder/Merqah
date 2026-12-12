@@ -39,6 +39,31 @@ const ALLOWED_EXTENSIONS = new Set([
   'webm',
 ]);
 
+const ALLOWED_MIME_PREFIXES = ['image/', 'audio/', 'text/'];
+const ALLOWED_EXACT_MIMES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/epub+zip',
+  'application/octet-stream',
+]);
+
+function decodeMulterFilename(raw: string): string {
+  if (!raw) return 'document';
+  try {
+    // Multer decodes multipart header filenames as latin1; recover UTF-8 for Arabic/Unicode names
+    if (/[\u0080-\u00FF]/.test(raw) && !/[\u0600-\u06FF]/.test(raw)) {
+      const decoded = Buffer.from(raw, 'latin1').toString('utf8');
+      if (!decoded.includes('\uFFFD')) {
+        return decoded;
+      }
+    }
+  } catch {
+    // Fallback to raw filename
+  }
+  return raw;
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -46,11 +71,15 @@ const upload = multer({
     files: 10,
   },
   fileFilter: (_req, file, cb) => {
-    const ext = file.originalname.split('.').pop()?.toLowerCase() ?? '';
-    if (ALLOWED_EXTENSIONS.has(ext)) {
+    const cleanName = decodeMulterFilename(file.originalname);
+    const ext = cleanName.includes('.') ? cleanName.split('.').pop()?.toLowerCase() ?? '' : '';
+    const mime = (file.mimetype ?? '').toLowerCase();
+    const mimeAllowed =
+      ALLOWED_EXACT_MIMES.has(mime) || ALLOWED_MIME_PREFIXES.some((p) => mime.startsWith(p));
+    if (ALLOWED_EXTENSIONS.has(ext) || (mimeAllowed && (ext === '' || mime !== 'application/octet-stream'))) {
       cb(null, true);
     } else {
-      cb(new Error(`صيغة الملف غير مدعومة: .${ext || 'unknown'}`));
+      cb(new Error(`صيغة الملف غير مدعومة: .${ext || mime || 'unknown'}`));
     }
   },
 });
@@ -466,18 +495,19 @@ router.post(
       const skippedDuplicates = [];
 
       for (const file of files) {
+        const originalName = decodeMulterFilename(file.originalname);
         const hash = sha256Buffer(file.buffer);
         const existingDup = await mirqahStore.findSourceBySha256(ownerId, hash);
         if (existingDup) {
           skippedDuplicates.push({
-            filename: file.originalname,
+            filename: originalName,
             existingSourceId: existingDup.id,
             existingTitle: existingDup.title,
           });
           continue;
         }
 
-        const safeName = file.originalname.replace(/\.[^/.]+$/, '').trim() || 'مصدر بدون عنوان';
+        const safeName = originalName.replace(/\.[^/.]+$/, '').trim() || 'مصدر بدون عنوان';
         const customTitle =
           files.length === 1 && typeof req.body.title === 'string' && req.body.title.trim()
             ? req.body.title.trim()
@@ -487,7 +517,7 @@ router.post(
         await objectStorage.putObject({
           ownerId,
           sourceId: crypto.randomUUID(),
-          filename: file.originalname,
+          filename: originalName,
           mimeType: file.mimetype,
           buffer: file.buffer,
         });
@@ -499,8 +529,8 @@ router.post(
           seriesId,
           volumeNumber: volumeNumber && volumeNumber > 0 ? volumeNumber : null,
           volumeLabel,
-          sourceType: inferSourceTypeFromFile(file.originalname, file.mimetype),
-          originalFilename: file.originalname,
+          sourceType: inferSourceTypeFromFile(originalName, file.mimetype),
+          originalFilename: originalName,
           mimeType: file.mimetype,
           fileSizeBytes: file.size,
           sha256Hash: hash,
@@ -512,7 +542,7 @@ router.post(
 
         mirqahStore.setPendingJobPayload(src.id, {
           fileBuffer: file.buffer,
-          filename: file.originalname,
+          filename: originalName,
           mimeType: file.mimetype,
         });
         const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, batch?.id ?? null);
@@ -520,7 +550,14 @@ router.post(
       }
 
       if (createdSources.length > 0) {
-        triggerWorkerSoon();
+        if (process.env.VERCEL === '1') {
+          // Serverless runtimes freeze immediately after response; process while file buffers are in memory
+          await processNextAvailableJobs(createdSources.length).catch((err) => {
+            console.error('Vercel inline ingestion warning:', err instanceof Error ? err.message : err);
+          });
+        } else {
+          triggerWorkerSoon();
+        }
       }
 
       res.status(201).json({
@@ -594,7 +631,13 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
       mimeType: 'text/plain',
     });
     const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
-    triggerWorkerSoon();
+    if (process.env.VERCEL === '1') {
+      await processNextAvailableJobs(1).catch((err) => {
+        console.error('Vercel inline manual ingestion warning:', err instanceof Error ? err.message : err);
+      });
+    } else {
+      triggerWorkerSoon();
+    }
 
     res.status(201).json({ source: src, job });
   } catch (err) {

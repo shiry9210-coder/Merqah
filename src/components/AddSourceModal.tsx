@@ -201,7 +201,10 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                   type="file"
                   multiple
                   accept=".pdf,.docx,.pptx,.epub,.txt,.md,.html,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a,.ogg,.webm"
-                  onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
+                  onChange={(e) => {
+                    setFiles(Array.from(e.target.files ?? []));
+                    setError(null);
+                  }}
                   className="hidden"
                 />
                 <Upload className="w-6 h-6 mx-auto mb-2 text-[var(--accent-emerald)]" />
@@ -211,12 +214,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
                       ? `تم اختيار ${files.length} ملف(ات)`
                       : `${files.length} file(s) selected`
                     : isAr
-                      ? 'اضغط لاختيار ملف واحد أو دفعة ملفات (حتى 25MB للملف)'
-                      : 'Click to select single or batch files (max 25MB each)'}
+                      ? 'اضغط لاختيار ملف واحد أو دفعة ملفات (يفضّل أقل من 4MB على Vercel)'
+                      : 'Click to select single or batch files (max 4MB on Vercel, 25MB local)'}
                 </p>
                 {files.length > 0 && (
                   <p className="text-xs text-[var(--ink-secondary)] mt-1 truncate">
-                    {files.map((f) => f.name).join(' · ')}
+                    {files.map((f) => `${f.name} (${(f.size / (1024 * 1024)).toFixed(2)} MB)`).join(' · ')}
                   </p>
                 )}
               </label>
@@ -485,6 +488,12 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
               </label>
             </div>
           </div>
+
+          {error && (
+            <div className="p-3 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/30 text-sm text-[var(--status-danger)]">
+              {error}
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-3 pt-2 border-t border-[var(--border-subtle)]">
             <button

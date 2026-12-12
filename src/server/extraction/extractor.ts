@@ -161,19 +161,31 @@ export async function extractDocumentContent(input: {
   // 4) PDF -> Page-by-page extraction preserving exact pdfPageIndex + printed page number
   if (mime === 'application/pdf' || ext === 'pdf') {
     const pageTexts: string[] = [];
-    const pdfParse = getPdfParse();
-    const data = await pdfParse(input.buffer, {
-      pagerender: async (pageData: { getTextContent: () => Promise<{ items: Array<{ str?: string }> }> }) => {
-        const tc = await pageData.getTextContent();
-        const text = tc.items
-          .map((item) => item.str ?? '')
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        pageTexts.push(text);
-        return text;
-      },
-    });
+    let data: { text?: string; numpages?: number } = {};
+    try {
+      const pdfParse = getPdfParse();
+      data = await pdfParse(input.buffer, {
+        pagerender: async (pageData: { getTextContent: () => Promise<{ items: Array<{ str?: string }> }> }) => {
+          const tc = await pageData.getTextContent();
+          const text = tc.items
+            .map((item) => item.str ?? '')
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          pageTexts.push(text);
+          return text;
+        },
+      });
+    } catch (pdfErr) {
+      console.warn('Local PDF parse failed, falling back to AI OCR:', pdfErr instanceof Error ? pdfErr.message : pdfErr);
+      return {
+        segments: [],
+        toc: [],
+        totalPages: null,
+        requiresAiOcr: true,
+        requiresAiTranscription: false,
+      };
+    }
 
     const pages = pageTexts.length > 0 ? pageTexts : [data.text ?? ''];
     const totalChars = pages.reduce((acc, p) => acc + p.trim().length, 0);
