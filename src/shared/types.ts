@@ -186,6 +186,41 @@ export interface TagRecord {
   createdAt: string;
 }
 
+export type ChunkQualityFlag =
+  | 'detached_al'
+  | 'repeated_chars'
+  | 'glued_words'
+  | 'fragmented_letters'
+  | 'low_known_words'
+  | 'corrupted_encoding'
+  | 'reversed_direction'
+  | 'too_short'
+  | 'toc_like_content';
+
+export type ChunkExtractionMethod = 'text_layer' | 'page_image_ocr' | 'manual';
+
+export interface SourceExtractionMeta {
+  totalExtractedPages?: number;
+  tocPagesCount?: number;
+  contentPagesCount?: number;
+  ocrPagesCount?: number;
+  tocPageIndexes?: number[];
+}
+
+export interface SourceReviewGate {
+  canApprove: boolean;
+  avgQualityScore: number;
+  minQualityScore: number;
+  lowQualityChunksCount: number;
+  tocLikeChunksCount: number;
+  tocPagesCount: number;
+  totalPagesConsidered: number;
+  tocRatio: number;
+  ocrPagesCount: number;
+  blockReasonsAr: string[];
+  blockReasonsEn: string[];
+}
+
 export interface AiAnalysisReport {
   summary: string;
   suggestedAcademicNodeIds: string[];
@@ -212,6 +247,7 @@ export interface AiAnalysisReport {
     confidenceScore: number;
     evidenceChunkIndexes: number[];
   }>;
+  extractionMeta?: SourceExtractionMeta;
   generatedAt: string;
   modelId: string;
 }
@@ -292,6 +328,9 @@ export interface SourceChunk {
   originalText: string;
   normalizedText: string;
   tokenCount: number | null;
+  qualityScore: number;
+  qualityFlags: ChunkQualityFlag[];
+  extractionMethod: ChunkExtractionMethod;
   createdAt: string;
 }
 

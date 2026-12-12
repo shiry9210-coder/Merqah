@@ -151,6 +151,13 @@ export async function runDatabaseSetup(): Promise<DatabaseSetupResult> {
   }
 }
 
+export const CHUNK_QUALITY_SCHEMA_SQL = `
+ALTER TABLE source_chunks
+  ADD COLUMN IF NOT EXISTS quality_score SMALLINT NULL CHECK (quality_score BETWEEN 0 AND 100),
+  ADD COLUMN IF NOT EXISTS quality_flags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS extraction_method TEXT NOT NULL DEFAULT 'text_layer' CHECK (extraction_method IN ('text_layer','page_image_ocr','manual'));
+`;
+
 export async function ensureAuthLookupFunction(): Promise<void> {
   const adminUrl = process.env.DATABASE_URL?.trim();
   if (!adminUrl) return;
@@ -160,6 +167,7 @@ export async function ensureAuthLookupFunction(): Promise<void> {
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE mirqah_migrator');
     await client.query(readSqlFile('04_auth_lookup_fn.sql'));
+    await client.query(CHUNK_QUALITY_SCHEMA_SQL);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

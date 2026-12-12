@@ -1,12 +1,26 @@
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { SourceType } from '../shared/types';
+import { apiRequest } from './api';
+import {
+  classifyPageKind,
+  extractPrintedPageNumber,
+  reconstructArabicPdfPage,
+  scoreArabicTextQuality,
+  type PositionedPdfItem,
+} from '../shared/arabicPdfCleanup';
+import type {
+  ChunkExtractionMethod,
+  SourceExtractionMeta,
+  SourceType,
+} from '../shared/types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface ExtractedPageSegment {
   text: string;
+  pageKind?: 'content' | 'toc';
+  extractionMethod?: ChunkExtractionMethod;
   volumeNumber?: number | null;
   volumeLabel?: string | null;
   partTitle?: string | null;
@@ -32,6 +46,7 @@ export type BrowserExtractionResult =
       totalPages: number | null;
       sha256Hash: string;
       sourceType: SourceType;
+      extractionMeta: SourceExtractionMeta;
     }
   | {
       kind: 'binary_upload';
@@ -62,7 +77,11 @@ function stripXmlTags(xml: string): string {
     .trim();
 }
 
-function detectHeadings(text: string, pageNum: number | null, pdfPageIndex: number | null): ExtractedTocEntry[] {
+function detectHeadings(
+  text: string,
+  printedPageNum: number | null,
+  pdfPageIndex: number | null
+): ExtractedTocEntry[] {
   const headings: ExtractedTocEntry[] = [];
   const lines = text
     .split('\n')
@@ -75,7 +94,7 @@ function detectHeadings(text: string, pageNum: number | null, pdfPageIndex: numb
       headings.push({
         headingLevel: mdMatch[1].length,
         title: mdMatch[2].trim(),
-        pageNumberStart: pageNum,
+        pageNumberStart: printedPageNum,
         pdfPageIndex,
       });
       continue;
@@ -84,7 +103,7 @@ function detectHeadings(text: string, pageNum: number | null, pdfPageIndex: numb
       headings.push({
         headingLevel: /^(الباب|القسم|Chapter)/i.test(line) ? 1 : 2,
         title: line,
-        pageNumberStart: pageNum,
+        pageNumberStart: printedPageNum,
         pdfPageIndex,
       });
     }
@@ -103,7 +122,6 @@ async function computeSha256Hex(buffer: ArrayBuffer, fallbackSeed: string): Prom
   } catch {
     // Fallback below if insecure context
   }
-  // Deterministic lightweight hash fallback (non-cryptographic, only for insecure HTTP)
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
   const view = new Uint8Array(buffer);
@@ -154,11 +172,62 @@ async function compressImageIfLarge(file: File, maxBytes = 3.2 * 1024 * 1024): P
   }
 }
 
+/**
+ * Renders a PDF page onto an offscreen canvas and encodes it as a crisp, compact JPEG
+ * suitable for server-side Gemini Vision OCR (/api/library/sources/ocr-page).
+ */
+async function renderPdfPageToJpegBase64(page: pdfjsLib.PDFPageProxy): Promise<string | null> {
+  if (typeof document === 'undefined') return null;
+  try {
+    const baseViewport = page.getViewport({ scale: 1 });
+    const targetMaxDim = 1650;
+    const scale = Math.max(
+      1.2,
+      Math.min(2.1, targetMaxDim / Math.max(baseViewport.width, baseViewport.height, 1))
+    );
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    // White background so transparent Arabic glyphs/layers stay high contrast
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({
+      canvasContext: ctx,
+      viewport,
+      canvas,
+    } as Parameters<pdfjsLib.PDFPageProxy['render']>[0]).promise;
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+    canvas.width = 0;
+    canvas.height = 0;
+    return base64;
+  } catch {
+    return null;
+  }
+}
+
+interface PageOcrResponse {
+  text: string;
+  quality: { score: number; isWeak: boolean; flags: string[] };
+  pageKind: 'toc' | 'content';
+  parsedTocEntries: ExtractedTocEntry[];
+  printedPageNumber: number | null;
+}
+
 export async function extractFileInBrowser(
   file: File,
   options: {
     volumeNumber?: number | null;
     volumeLabel?: string | null;
+    allowOcrFallback?: boolean;
+    maxOcrPages?: number;
     isAr: boolean;
   },
   onProgress?: (statusText: string) => void
@@ -182,7 +251,7 @@ export async function extractFileInBrowser(
   const arrayBuffer = await file.arrayBuffer();
   const sha256Hash = await computeSha256Hex(arrayBuffer, file.name);
 
-  // 3) PDF -> Client-side page-by-page extraction via pdfjs-dist (supports 50MB-100MB+ PDFs!)
+  // 3) PDF -> Geometric Arabic reconstruction + per-page quality detection + page-image OCR fallback + TOC exclusion
   if (mime === 'application/pdf' || ext === 'pdf') {
     try {
       const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
@@ -190,62 +259,164 @@ export async function extractFileInBrowser(
       const numPages = pdf.numPages;
       const segments: ExtractedPageSegment[] = [];
       const toc: ExtractedTocEntry[] = [];
-      let totalChars = 0;
+      const tocPageIndexes: number[] = [];
+      let ocrPagesCount = 0;
+      let ocrDisabledReason: string | null = null;
+      const allowOcr = options.allowOcrFallback !== false;
+      const maxOcrPages = options.maxOcrPages ?? 45;
+      let totalExtractedChars = 0;
 
       for (let p = 1; p <= numPages; p++) {
-        if (p === 1 || p % 5 === 0 || p === numPages) {
+        if (p === 1 || p % 4 === 0 || p === numPages) {
           onProgress?.(
             options.isAr
-              ? `جاري استخراج نص الكتاب على جهازك (صفحة ${p} من ${numPages})...`
-              : `Extracting PDF text locally (page ${p} of ${numPages})...`
+              ? `جاري فحص جودة واستخراج النص (صفحة ${p} من ${numPages})...`
+              : `Inspecting quality & extracting PDF (page ${p} of ${numPages})...`
           );
         }
+
         const page = await pdf.getPage(p);
         const content = await page.getTextContent();
-        const pageText = (content.items as Array<{ str?: string; hasEOL?: boolean }>)
-          .map((item) => (item.str ?? '') + (item.hasEOL ? '\n' : ' '))
-          .join('')
-          .replace(/[ \t]+/g, ' ')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
+        const positioned: PositionedPdfItem[] = (
+          content.items as Array<{
+            str?: string;
+            transform?: number[];
+            width?: number;
+            height?: number;
+            hasEOL?: boolean;
+            dir?: string;
+          }>
+        ).map((item) => {
+          const tr = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 10, 0, 0];
+          return {
+            str: item.str ?? '',
+            x: Number(tr[4] ?? 0),
+            y: Number(tr[5] ?? 0),
+            width: Number(item.width ?? 0),
+            height: Number(item.height ?? Math.hypot(tr[2] ?? 0, tr[3] ?? 10) ?? 10),
+            hasEOL: item.hasEOL,
+            dir: item.dir,
+          };
+        });
 
-        if (pageText.length > 0) {
-          totalChars += pageText.length;
-          const printedMatch = /^(?:ص\s*)?(\d{1,4})\b/.exec(pageText);
-          const printedNum = printedMatch ? Number(printedMatch[1]) : p;
-          segments.push({
-            text: pageText,
-            volumeNumber: options.volumeNumber ?? null,
-            volumeLabel: options.volumeLabel ?? null,
-            pageNumberStart: printedNum > 0 && printedNum < 10000 ? printedNum : p,
-            pageNumberEnd: printedNum > 0 && printedNum < 10000 ? printedNum : p,
-            pdfPageIndex: p,
-          });
-          if (toc.length < 80) {
-            toc.push(...detectHeadings(pageText, printedNum > 0 && printedNum < 10000 ? printedNum : p, p));
+        let pageText = reconstructArabicPdfPage(positioned);
+        let extractionMethod: ChunkExtractionMethod = 'text_layer';
+
+        // 1) Classify TOC pages BEFORE running OCR or content indexing
+        let pageClass = classifyPageKind(pageText, p, numPages);
+        if (pageClass.kind === 'toc') {
+          tocPageIndexes.push(p);
+          if (toc.length < 200) {
+            toc.push(...pageClass.parsedTocEntries);
           }
+          continue; // Never index TOC pages as content chunks
+        }
+
+        // 2) Detect per-page text layer quality; fall back to page-image OCR if weak/broken or empty
+        const textQuality = scoreArabicTextQuality(pageText, file.name);
+        const needsPageOcr = textQuality.isWeak || pageText.trim().length < 40;
+
+        if (needsPageOcr && allowOcr && !ocrDisabledReason && ocrPagesCount < maxOcrPages) {
+          onProgress?.(
+            options.isAr
+              ? `جودة طبقة النص ضعيفة في صفحة ${p}/${numPages} (${textQuality.score}%) — جاري استخدام OCR على صورة الصفحة...`
+              : `Weak text layer on page ${p}/${numPages} (${textQuality.score}%) — running page-image OCR...`
+          );
+
+          const jpegBase64 = await renderPdfPageToJpegBase64(page);
+          if (jpegBase64) {
+            try {
+              const ocrRes = await apiRequest<PageOcrResponse>('/api/library/sources/ocr-page', {
+                method: 'POST',
+                body: {
+                  imageBase64: jpegBase64,
+                  mimeType: 'image/jpeg',
+                  pdfPageIndex: p,
+                  sourceKey: sha256Hash.slice(0, 20),
+                },
+              });
+
+              const ocrText = (ocrRes.text ?? '').trim();
+              if (ocrText.length >= 20) {
+                // Re-check if OCR revealed this page is actually a TOC page
+                const ocrClass = classifyPageKind(ocrText, p, numPages);
+                if (ocrClass.kind === 'toc' || ocrRes.pageKind === 'toc') {
+                  tocPageIndexes.push(p);
+                  if (toc.length < 200) {
+                    toc.push(...(ocrClass.parsedTocEntries.length ? ocrClass.parsedTocEntries : ocrRes.parsedTocEntries ?? []));
+                  }
+                  ocrPagesCount += 1;
+                  continue;
+                }
+
+                const ocrQuality = scoreArabicTextQuality(ocrText, file.name);
+                if (ocrQuality.score >= textQuality.score || pageText.trim().length < 40) {
+                  pageText = ocrText;
+                  extractionMethod = 'page_image_ocr';
+                  ocrPagesCount += 1;
+                }
+              }
+            } catch (ocrErr) {
+              const msg = ocrErr instanceof Error ? ocrErr.message : '';
+              // Stop retrying OCR on remaining pages if privacy/quota/config blocks it
+              if (/حصة|خصوصية|GEMINI_API_KEY|403|429|503/i.test(msg)) {
+                ocrDisabledReason = msg;
+              }
+            }
+          }
+        }
+
+        if (!pageText.trim()) continue;
+        totalExtractedChars += pageText.length;
+
+        // 3) Strictly separate printed page number from PDF file page index (null if unknown — NEVER pdf page!)
+        const printedPageNum = extractPrintedPageNumber(pageText, numPages);
+
+        segments.push({
+          text: pageText,
+          pageKind: 'content',
+          extractionMethod,
+          volumeNumber: options.volumeNumber ?? null,
+          volumeLabel: options.volumeLabel ?? null,
+          pageNumberStart: printedPageNum,
+          pageNumberEnd: printedPageNum,
+          pdfPageIndex: p,
+        });
+
+        if (toc.length < 200) {
+          toc.push(...detectHeadings(pageText, printedPageNum, p));
         }
       }
 
-      // Scanned image-only PDF (no embedded text layer)
-      if (totalChars < 40) {
+      if (totalExtractedChars < 30 && tocPageIndexes.length === 0) {
         if (file.size <= 3.8 * 1024 * 1024) {
           return { kind: 'binary_upload', file, reason: 'scanned_pdf' };
         }
         return {
           kind: 'error',
-          messageAr: `هذا الملف (${numPages} صفحة) هو PDF مصوّر بالصور بدون طبقة نصية وحجمه ${(file.size / (1024 * 1024)).toFixed(1)} ميجابايت. الكتب النصية تعمل بأي حجم، أما الملفات المصوّرة بالكامل فتحتاج أن يكون الملف أقل من 4 ميجابايت للرفع المباشر للتعرف الضوئي (OCR) أو تقسيمه لأجزاء.`,
-          messageEn: `This ${numPages}-page PDF is a scanned image-only file (${(file.size / (1024 * 1024)).toFixed(1)} MB) without selectable text. Text PDFs of any size work directly; image-only scans must be under 4 MB per upload for cloud OCR.`,
+          messageAr: ocrDisabledReason
+            ? `تعذر استخراج النص من هذا الملف المصوّر لأن OCR متوقف: ${ocrDisabledReason}`
+            : `تعذر العثور على نص قابل للقراءة في هذا الملف (${numPages} صفحة). تأكد من تفعيل الذكاء الاصطناعي ليتم استخدام OCR على صور الصفحات.`,
+          messageEn: ocrDisabledReason
+            ? `Could not extract text from scanned PDF because OCR is unavailable: ${ocrDisabledReason}`
+            : `No readable text found in this ${numPages}-page PDF. Enable Cloud AI for page-image OCR.`,
         };
       }
 
       return {
         kind: 'extracted',
         segments,
-        toc: toc.slice(0, 80),
+        toc: toc.slice(0, 200),
         totalPages: numPages,
         sha256Hash,
         sourceType: 'book',
+        extractionMeta: {
+          totalExtractedPages: numPages,
+          tocPagesCount: tocPageIndexes.length,
+          contentPagesCount: segments.length,
+          ocrPagesCount,
+          tocPageIndexes,
+        },
       };
     } catch {
       if (file.size <= 3.8 * 1024 * 1024) {
@@ -279,13 +450,15 @@ export async function extractFileInBrowser(
     const rawParts = sections.length ? sections : fullText ? [fullText] : [];
     const segments: ExtractedPageSegment[] = rawParts.map((text, idx) => ({
       text,
+      pageKind: 'content',
+      extractionMethod: 'text_layer',
       volumeNumber: options.volumeNumber ?? null,
       volumeLabel: options.volumeLabel ?? null,
       pageNumberStart: idx + 1,
       pageNumberEnd: idx + 1,
       pdfPageIndex: null,
     }));
-    const toc = segments.flatMap((s) => detectHeadings(s.text, s.pageNumberStart ?? null, null)).slice(0, 60);
+    const toc = segments.flatMap((s) => detectHeadings(s.text, s.pageNumberStart ?? null, null)).slice(0, 80);
     return {
       kind: 'extracted',
       segments,
@@ -293,10 +466,16 @@ export async function extractFileInBrowser(
       totalPages: segments.length || 1,
       sha256Hash,
       sourceType: 'document',
+      extractionMeta: {
+        totalExtractedPages: segments.length || 1,
+        tocPagesCount: 0,
+        contentPagesCount: segments.length,
+        ocrPagesCount: 0,
+      },
     };
   }
 
-  // 5) PPTX slides via JSZip (strips heavy slide images/videos in browser!)
+  // 5) PPTX slides via JSZip
   if (
     mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
     ext === 'pptx'
@@ -320,6 +499,8 @@ export async function extractFileInBrowser(
       const firstLine = text.split('\n')[0]?.slice(0, 90) ?? `شريحة ${slideNum}`;
       segments.push({
         text,
+        pageKind: 'content',
+        extractionMethod: 'text_layer',
         volumeNumber: options.volumeNumber ?? null,
         volumeLabel: options.volumeLabel ?? null,
         sectionTitle: firstLine,
@@ -341,6 +522,12 @@ export async function extractFileInBrowser(
       totalPages: slideFiles.length || 1,
       sha256Hash,
       sourceType: 'slides',
+      extractionMeta: {
+        totalExtractedPages: slideFiles.length || 1,
+        tocPagesCount: 0,
+        contentPagesCount: segments.length,
+        ocrPagesCount: 0,
+      },
     };
   }
 
@@ -360,6 +547,8 @@ export async function extractFileInBrowser(
       const chNum = i + 1;
       segments.push({
         text,
+        pageKind: 'content',
+        extractionMethod: 'text_layer',
         volumeNumber: options.volumeNumber ?? null,
         volumeLabel: options.volumeLabel ?? null,
         chapterTitle: `قسم ${chNum}`,
@@ -378,6 +567,12 @@ export async function extractFileInBrowser(
       totalPages: segments.length || 1,
       sha256Hash,
       sourceType: 'book',
+      extractionMeta: {
+        totalExtractedPages: segments.length || 1,
+        tocPagesCount: 0,
+        contentPagesCount: segments.length,
+        ocrPagesCount: 0,
+      },
     };
   }
 
@@ -387,6 +582,8 @@ export async function extractFileInBrowser(
   const pages = cleaned.split(/\n---+\n|\f/).map((p) => p.trim()).filter(Boolean);
   const segments: ExtractedPageSegment[] = (pages.length ? pages : cleaned ? [cleaned] : []).map((text, idx) => ({
     text,
+    pageKind: 'content',
+    extractionMethod: 'text_layer',
     volumeNumber: options.volumeNumber ?? null,
     volumeLabel: options.volumeLabel ?? null,
     pageNumberStart: idx + 1,
@@ -401,11 +598,17 @@ export async function extractFileInBrowser(
     totalPages: segments.length || 1,
     sha256Hash,
     sourceType: 'document',
+    extractionMeta: {
+      totalExtractedPages: segments.length || 1,
+      tocPagesCount: 0,
+      contentPagesCount: segments.length,
+      ocrPagesCount: 0,
+    },
   };
 }
 
 /**
- * Splits extracted segments into compact JSON batches (~500K chars / < 1.5 MB UTF-8 each)
+ * Splits extracted segments into compact JSON batches (~450K chars / < 1.5 MB UTF-8 each)
  * so even massive 1,000+ page books never hit Vercel's 4.5 MB serverless body limit.
  */
 export function splitSegmentsIntoPayloadBatches(

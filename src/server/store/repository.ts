@@ -1432,6 +1432,9 @@ export class MirqahStore {
           originalText: d.originalText,
           normalizedText: d.normalizedText,
           tokenCount: d.tokenCount,
+          qualityScore: d.qualityScore,
+          qualityFlags: d.qualityFlags,
+          extractionMethod: d.extractionMethod,
         });
         result.push(existing);
       } else {
@@ -1458,6 +1461,9 @@ export class MirqahStore {
           originalText: d.originalText,
           normalizedText: d.normalizedText,
           tokenCount: d.tokenCount,
+          qualityScore: d.qualityScore,
+          qualityFlags: d.qualityFlags,
+          extractionMethod: d.extractionMethod,
           createdAt: nowIso(),
         };
         this.state.sourceChunks.push(chunk);

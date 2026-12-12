@@ -1,11 +1,19 @@
 import crypto from 'crypto';
 import net from 'net';
+import {
+  isTocLikeChunkText,
+  normalizeArabicPresentationForms,
+  scoreArabicTextQuality,
+  type ChunkExtractionMethod,
+  type ChunkQualityFlag,
+} from '../../shared/arabicPdfCleanup.js';
 
 const ARABIC_DIACRITICS_REGEX = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g;
 const TATWEEL_REGEX = /\u0640/g;
 
 /**
  * Normalizes Arabic text for consistent lexical matching and indexing:
+ * - Normalizes Arabic Presentation Forms (FB50-FDFF, FE70-FEFF) to logical Unicode
  * - Strips harakat/tashkeel and Quranic annotations
  * - Removes tatweel (kashida)
  * - Unifies Alef variants (أ إ آ ٱ -> ا), Alef Maksura (ى -> ي), Taa Marbuta (ة -> ه)
@@ -13,7 +21,7 @@ const TATWEEL_REGEX = /\u0640/g;
  */
 export function normalizeArabicText(input: string): string {
   if (!input) return '';
-  return input
+  return normalizeArabicPresentationForms(input)
     .replace(ARABIC_DIACRITICS_REGEX, '')
     .replace(TATWEEL_REGEX, '')
     .replace(/[أإآٱ]/g, 'ا')
@@ -57,6 +65,8 @@ export function formatTimestampMs(ms: number): string {
 
 export interface PageSegment {
   text: string;
+  pageKind?: 'content' | 'toc';
+  extractionMethod?: ChunkExtractionMethod;
   volumeNumber?: number | null;
   volumeLabel?: string | null;
   partTitle?: string | null;
@@ -88,8 +98,16 @@ export interface ChunkDraft {
   originalText: string;
   normalizedText: string;
   tokenCount: number;
+  qualityScore: number;
+  qualityFlags: ChunkQualityFlag[];
+  extractionMethod: ChunkExtractionMethod;
 }
 
+/**
+ * Builds the user-facing citation locator strictly displaying the PRINTED page number.
+ * If the printed page number is unknown (null) on a PDF page, displays "ص غير محدد"
+ * instead of substituting the PDF file page index.
+ */
 export function buildLocatorDisplay(seg: {
   volumeNumber?: number | null;
   volumeLabel?: string | null;
@@ -112,9 +130,8 @@ export function buildLocatorDisplay(seg: {
     } else {
       parts.push(`ص ${seg.pageNumberStart}`);
     }
-  }
-  if (seg.pdfPageIndex && seg.pdfPageIndex !== seg.pageNumberStart) {
-    parts.push(`PDF ${seg.pdfPageIndex}`);
+  } else if (seg.pdfPageIndex !== null && seg.pdfPageIndex !== undefined) {
+    parts.push('ص غير محدد');
   }
   if (seg.startTimeMs !== null && seg.startTimeMs !== undefined) {
     const startStr = formatTimestampMs(seg.startTimeMs);
@@ -130,7 +147,8 @@ export function buildLocatorDisplay(seg: {
 
 /**
  * Splits extracted page/timestamp segments into clean scholarly chunks (~900-1300 chars)
- * preserving exact printed page numbers, PDF index, character offsets, and audio timestamps.
+ * excluding TOC pages, preserving printed page numbers separately from PDF file page index,
+ * and computing per-chunk Arabic text quality scores and defect flags.
  */
 export function chunkSegments(segments: PageSegment[], maxChars = 1150): ChunkDraft[] {
   const drafts: ChunkDraft[] = [];
@@ -138,8 +156,10 @@ export function chunkSegments(segments: PageSegment[], maxChars = 1150): ChunkDr
   let globalOffset = 0;
 
   for (const seg of segments) {
-    const raw = seg.text.trim();
+    if (seg.pageKind === 'toc') continue;
+    const raw = normalizeArabicPresentationForms(seg.text ?? '').trim();
     if (!raw) continue;
+    if (isTocLikeChunkText(raw)) continue;
 
     const paragraphs = raw
       .split(/\n{2,}/)
@@ -149,10 +169,12 @@ export function chunkSegments(segments: PageSegment[], maxChars = 1150): ChunkDr
     let buffer = '';
     let paraStartIdx = 0;
     let chunkStartOffset = globalOffset;
+    const method: ChunkExtractionMethod = seg.extractionMethod ?? 'text_layer';
 
     const flush = (endOffset: number, pIdx: number) => {
       const trimmed = buffer.trim();
       if (!trimmed) return;
+      const quality = scoreArabicTextQuality(trimmed);
       const locatorDisplay = buildLocatorDisplay({
         volumeNumber: seg.volumeNumber,
         volumeLabel: seg.volumeLabel,
@@ -182,6 +204,9 @@ export function chunkSegments(segments: PageSegment[], maxChars = 1150): ChunkDr
         originalText: trimmed,
         normalizedText: normalizeArabicText(trimmed),
         tokenCount: estimateTokenCount(trimmed),
+        qualityScore: quality.score,
+        qualityFlags: quality.flags,
+        extractionMethod: method,
       });
       buffer = '';
     };
@@ -195,7 +220,6 @@ export function chunkSegments(segments: PageSegment[], maxChars = 1150): ChunkDr
       }
 
       if (p.length > maxChars) {
-        // Split very long paragraph on sentence boundaries
         const sentences = p.split(/(?<=[.!؟،\n])\s+/);
         for (const s of sentences) {
           if (buffer.length > 0 && buffer.length + s.length + 1 > maxChars) {

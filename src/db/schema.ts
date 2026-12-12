@@ -209,6 +209,9 @@ export const sourceChunks = pgTable('source_chunks', {
   originalText: text('original_text').notNull(),
   normalizedText: text('normalized_text').notNull(),
   tokenCount: integer('token_count'),
+  qualityScore: smallint('quality_score'),
+  qualityFlags: jsonb('quality_flags').notNull().default([]),
+  extractionMethod: text('extraction_method').notNull().default('text_layer'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 

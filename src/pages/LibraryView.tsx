@@ -14,6 +14,10 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { RELATION_LABELS, SOURCE_TYPE_LABELS } from '../i18n/messages';
+import {
+  QUALITY_FLAG_LABELS,
+  WEAK_QUALITY_THRESHOLD,
+} from '../shared/arabicPdfCleanup';
 import type {
   AcademicNode,
   CollectionRecord,
@@ -23,9 +27,41 @@ import type {
   SeriesRecord,
   SourceChunk,
   SourceRecord,
+  SourceReviewGate,
   SourceTocEntry,
   SourceType,
 } from '../shared/types';
+
+function formatPrintedPageLabel(
+  ch: {
+    volumeLabel?: string | null;
+    volumeNumber?: number | null;
+    pageNumberStart?: number | null;
+    pageNumberEnd?: number | null;
+    pdfPageIndex?: number | null;
+    locatorDisplay?: string;
+  },
+  isAr: boolean
+): string {
+  const parts: string[] = [];
+  if (ch.volumeLabel) {
+    parts.push(ch.volumeLabel);
+  } else if (ch.volumeNumber) {
+    parts.push(isAr ? `ج ${ch.volumeNumber}` : `Vol. ${ch.volumeNumber}`);
+  }
+  if (ch.pageNumberStart !== null && ch.pageNumberStart !== undefined) {
+    if (ch.pageNumberEnd && ch.pageNumberEnd !== ch.pageNumberStart) {
+      parts.push(isAr ? `ص ${ch.pageNumberStart}–${ch.pageNumberEnd}` : `pp. ${ch.pageNumberStart}–${ch.pageNumberEnd}`);
+    } else {
+      parts.push(isAr ? `ص ${ch.pageNumberStart}` : `p. ${ch.pageNumberStart}`);
+    }
+  } else if (ch.pdfPageIndex !== null && ch.pdfPageIndex !== undefined) {
+    parts.push(isAr ? 'ص غير محدد' : 'Printed page: Unspecified');
+  } else if (ch.locatorDisplay) {
+    parts.push(ch.locatorDisplay);
+  }
+  return parts.join(' · ') || (isAr ? 'ص غير محدد' : 'Unspecified');
+}
 
 interface LibraryViewProps {
   locale: Locale;
@@ -64,11 +100,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     chunks: SourceChunk[];
     toc: SourceTocEntry[];
     jobs: IngestionJob[];
+    reviewGate?: SourceReviewGate;
   } | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
   const [editSummary, setEditSummary] = useState('');
   const [savingReview, setSavingReview] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
 
   // Safe deletion modal state (preview_source_deletion_impact -> delete_source_with_edge_cleanup)
   const [deleteImpact, setDeleteImpact] = useState<DeletionImpactPreview | null>(null);
@@ -95,11 +133,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
     let cancelled = false;
     setLoadingDetail(true);
+    setReviewError(null);
     apiRequest<{
       source: SourceRecord;
       chunks: SourceChunk[];
       toc: SourceTocEntry[];
       jobs: IngestionJob[];
+      reviewGate?: SourceReviewGate;
     }>(`/api/library/sources/${selectedSourceId}`)
       .then((res) => {
         if (!cancelled) {
@@ -136,6 +176,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   const handleApproveOrEdit = async (reviewStatus: 'approved' | 'edited') => {
     if (!detail) return;
+    setReviewError(null);
+    if (reviewStatus === 'approved' && detail.reviewGate && !detail.reviewGate.canApprove) {
+      setReviewError(
+        (isAr ? detail.reviewGate.blockReasonsAr : detail.reviewGate.blockReasonsEn).join(' • ')
+      );
+      return;
+    }
     setSavingReview(true);
     try {
       const res = await apiRequest<{ source: SourceRecord }>(
@@ -159,6 +206,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             : 'Manual edits saved.'
       );
       await onRefresh();
+    } catch (err) {
+      setReviewError(
+        err instanceof Error
+          ? err.message
+          : isAr
+            ? 'تعذر حفظ حالة المراجعة.'
+            : 'Could not save review status.'
+      );
     } finally {
       setSavingReview(false);
     }
@@ -582,9 +637,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               </div>
 
-              {/* AI Report / Summary Review Box */}
+              {/* AI Report / Summary Review Box with Quality Review Gate */}
               <div className="space-y-3 bg-[var(--bg-subtle)]/70 border border-[var(--border-subtle)] rounded-lg p-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
                     {isAr ? 'الملخص التحليلي ومراجعة الاعتماد' : 'Summary & Human Review'}
                   </h3>
@@ -598,6 +653,88 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         : 'Pending Review'}
                   </span>
                 </div>
+
+                {/* Source-Level Extraction Quality Summary */}
+                {detail.reviewGate && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {isAr ? 'متوسط جودة النص' : 'Avg Text Quality'}
+                      </div>
+                      <div
+                        className={`font-mono-num font-bold text-sm ${
+                          detail.reviewGate.avgQualityScore >= 72
+                            ? 'text-[var(--accent-emerald)]'
+                            : 'text-[var(--status-danger)]'
+                        }`}
+                      >
+                        {detail.reviewGate.avgQualityScore}%
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {isAr ? 'مقاطع ضعيفة' : 'Weak Chunks'}
+                      </div>
+                      <div
+                        className={`font-mono-num font-bold text-sm ${
+                          detail.reviewGate.lowQualityChunksCount === 0
+                            ? 'text-[var(--accent-emerald)]'
+                            : 'text-[var(--status-danger)]'
+                        }`}
+                      >
+                        {detail.reviewGate.lowQualityChunksCount}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {isAr ? 'صفحات فهرس مستبعدة' : 'Excluded TOC Pages'}
+                      </div>
+                      <div className="font-mono-num font-bold text-sm text-[var(--ink-primary)]">
+                        {detail.reviewGate.tocPagesCount}{' '}
+                        <span className="text-[10px] font-normal text-[var(--ink-muted)]">
+                          ({Math.round(detail.reviewGate.tocRatio * 100)}%)
+                        </span>
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {isAr ? 'صفحات عبر OCR' : 'OCR Pages'}
+                      </div>
+                      <div className="font-mono-num font-bold text-sm text-[var(--accent-gold)]">
+                        {detail.reviewGate.ocrPagesCount}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Review Gate Block Notice */}
+                {detail.reviewGate && !detail.reviewGate.canApprove && (
+                  <div className="p-3 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/35 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--status-danger)]">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>
+                        {isAr
+                          ? 'تم إيقاف زر «اعتماد التقرير» للأسباب التالية:'
+                          : 'Report approval is blocked for the following reason(s):'}
+                      </span>
+                    </div>
+                    <ul className="list-disc list-inside text-xs text-[var(--status-danger)] space-y-1">
+                      {(isAr
+                        ? detail.reviewGate.blockReasonsAr
+                        : detail.reviewGate.blockReasonsEn
+                      ).map((reason, idx) => (
+                        <li key={idx}>{reason}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {reviewError && (
+                  <div className="p-2.5 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)]">
+                    {reviewError}
+                  </div>
+                )}
+
                 <textarea
                   rows={3}
                   value={editSummary}
@@ -608,9 +745,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={savingReview}
+                    disabled={savingReview || (detail.reviewGate ? !detail.reviewGate.canApprove : false)}
                     onClick={() => void handleApproveOrEdit('approved')}
-                    className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[var(--accent-emerald)] hover:bg-[var(--accent-emerald-hover)] text-white flex items-center gap-1.5 cursor-pointer"
+                    title={
+                      detail.reviewGate && !detail.reviewGate.canApprove
+                        ? (isAr ? detail.reviewGate.blockReasonsAr : detail.reviewGate.blockReasonsEn).join(' • ')
+                        : undefined
+                    }
+                    className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[var(--accent-emerald)] hover:bg-[var(--accent-emerald-hover)] text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     {isAr ? 'اعتماد التقرير والملخص' : 'Approve Analysis'}
@@ -619,7 +761,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     type="button"
                     disabled={savingReview}
                     onClick={() => void handleApproveOrEdit('edited')}
-                    className="px-3.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-surface)] cursor-pointer"
+                    className="px-3.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-strong)] hover:bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
                   >
                     {isAr ? 'حفظ التعديل اليدوي' : 'Save Manual Edit'}
                   </button>
@@ -630,27 +772,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               {detail.toc.length > 0 && (
                 <div className="space-y-2">
                   <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
-                    {isAr ? 'الفهرس الداخلي' : 'Table of Contents'}
+                    {isAr ? `الفهرس الداخلي (${detail.toc.length})` : `Table of Contents (${detail.toc.length})`}
                   </h3>
-                  <div className="border border-[var(--border-subtle)] rounded-md divide-y divide-[var(--border-subtle)]">
+                  <div className="border border-[var(--border-subtle)] rounded-md divide-y divide-[var(--border-subtle)] max-h-56 overflow-y-auto">
                     {detail.toc.map((entry) => (
                       <div
                         key={entry.id}
-                        className="px-3.5 py-2 text-xs flex items-center justify-between"
+                        className="px-3.5 py-2 text-xs flex items-center justify-between gap-2"
                       >
                         <span>{entry.title}</span>
-                        {entry.pageNumberStart !== null && (
-                          <span className="font-mono-num text-[var(--accent-gold)]">
-                            {isAr ? `ص ${entry.pageNumberStart}` : `p. ${entry.pageNumberStart}`}
-                          </span>
-                        )}
+                        <span className="font-mono-num text-[var(--accent-gold)] shrink-0">
+                          {entry.pageNumberStart !== null
+                            ? isAr
+                              ? `ص ${entry.pageNumberStart}`
+                              : `p. ${entry.pageNumberStart}`
+                            : isAr
+                              ? 'غير محدد'
+                              : 'Unspecified'}
+                        </span>
                       </div>
                     ))}
                   </div>
                 </div>
               )}
 
-              {/* Indexed Chunks with Exact Locators */}
+              {/* Indexed Chunks with Printed Page Locator & Per-Chunk Quality Score */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-[var(--ink-primary)] flex items-center gap-1.5">
@@ -662,30 +808,76 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
                 {detail.chunks.length === 0 ? (
                   <p className="text-xs text-[var(--ink-muted)]">
-                    {isAr ? 'لم تُستخرج مقاطع لهذا المصدر بعد.' : 'No chunks extracted yet.'}
+                    {isAr ? 'لم تُستخرج مقاطع محتوى لهذا المصدر بعد.' : 'No content chunks extracted yet.'}
                   </p>
                 ) : (
                   <div className="space-y-3">
-                    {detail.chunks.map((ch) => (
-                      <article
-                        key={ch.id}
-                        className="p-4 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-2"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--accent-gold)] font-mono-num">
-                          <span>
-                            #{ch.chunkIndex + 1} · {ch.locatorDisplay}
-                          </span>
-                          {ch.chapterTitle && (
-                            <span className="font-sans text-[var(--ink-secondary)]">
-                              {ch.chapterTitle}
-                            </span>
+                    {detail.chunks.map((ch) => {
+                      const isWeakChunk = ch.qualityScore < WEAK_QUALITY_THRESHOLD;
+                      const printedLabel = formatPrintedPageLabel(ch, isAr);
+                      return (
+                        <article
+                          key={ch.id}
+                          className={`p-4 rounded-lg bg-[var(--bg-canvas)] border space-y-2 ${
+                            isWeakChunk
+                              ? 'border-[var(--status-danger)]/50'
+                              : 'border-[var(--border-subtle)]'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-2 font-mono-num text-[var(--accent-gold)]">
+                              <span>
+                                #{ch.chunkIndex + 1} · {printedLabel}
+                              </span>
+                              <span className="font-sans text-[11px] text-[var(--ink-muted)]">
+                                {ch.extractionMethod === 'page_image_ocr'
+                                  ? isAr
+                                    ? '(OCR صورة)'
+                                    : '(Page Image OCR)'
+                                  : ch.extractionMethod === 'manual'
+                                    ? isAr
+                                      ? '(إدخال يدوي)'
+                                      : '(Manual)'
+                                    : isAr
+                                      ? '(طبقة نص)'
+                                      : '(Text Layer)'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {ch.chapterTitle && (
+                                <span className="font-sans text-[var(--ink-secondary)]">
+                                  {ch.chapterTitle}
+                                </span>
+                              )}
+                              <span
+                                className={`font-mono-num font-semibold text-[11px] ${
+                                  isWeakChunk
+                                    ? 'text-[var(--status-danger)]'
+                                    : ch.qualityScore >= 80
+                                      ? 'text-[var(--accent-emerald)]'
+                                      : 'text-[var(--accent-gold)]'
+                                }`}
+                              >
+                                {isAr ? `الجودة: ${ch.qualityScore}%` : `Quality: ${ch.qualityScore}%`}
+                              </span>
+                            </div>
+                          </div>
+
+                          {ch.qualityFlags && ch.qualityFlags.length > 0 && (
+                            <div className="text-[11px] text-[var(--status-danger)]">
+                              {isAr ? 'ملاحظات الجودة: ' : 'Quality flags: '}
+                              {ch.qualityFlags
+                                .map((f) => QUALITY_FLAG_LABELS[locale][f] ?? f)
+                                .join(isAr ? ' · ' : ' · ')}
+                            </div>
                           )}
-                        </div>
-                        <p className="font-quote text-base leading-loose text-[var(--ink-primary)] whitespace-pre-line">
-                          {ch.originalText}
-                        </p>
-                      </article>
-                    ))}
+
+                          <p className="font-quote text-base leading-loose text-[var(--ink-primary)] whitespace-pre-line">
+                            {ch.originalText}
+                          </p>
+                        </article>
+                      );
+                    })}
                   </div>
                 )}
               </div>

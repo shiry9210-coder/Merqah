@@ -1,5 +1,11 @@
 import { Type } from '@google/genai';
 import type { AiAnalysisReport, RelationType, StanceType } from '../../shared/types.js';
+import {
+  classifyPageKind,
+  evaluateSourceReviewGate,
+  extractPrintedPageNumber,
+  isTocLikeChunkText,
+} from '../../shared/arabicPdfCleanup.js';
 import { activeStore as mirqahStore } from '../store/store.js';
 import { extractDocumentContent } from '../extraction/extractor.js';
 import { chunkSegments, estimateTokenCount, type PageSegment } from '../utils/arabic.js';
@@ -120,16 +126,46 @@ async function runJobPipeline(
             payload.fileBuffer,
             payload.mimeType ?? 'image/png'
           );
-          segments = [
-            {
-              text: ocrText,
+          const ocrPages = ocrText.split(/\n---+\n|\f/).map((p) => p.trim()).filter(Boolean);
+          const ocrSegments: PageSegment[] = [];
+          const ocrTocEntries: Array<{
+            headingLevel: number;
+            title: string;
+            pageNumberStart: number | null;
+            pdfPageIndex: number | null;
+          }> = [];
+          let ocrTocCount = 0;
+
+          ocrPages.forEach((pText, idx) => {
+            const pdfIdx = idx + 1;
+            const cls = classifyPageKind(pText, pdfIdx, ocrPages.length);
+            if (cls.kind === 'toc') {
+              ocrTocCount += 1;
+              ocrTocEntries.push(...cls.parsedTocEntries);
+              return;
+            }
+            const printedNum = extractPrintedPageNumber(pText, ocrPages.length);
+            ocrSegments.push({
+              text: pText,
+              pageKind: 'content',
+              extractionMethod: 'page_image_ocr',
               volumeNumber: source.volumeNumber,
               volumeLabel: source.volumeLabel,
-              pageNumberStart: 1,
-              pageNumberEnd: 1,
-              pdfPageIndex: 1,
-            },
-          ];
+              pageNumberStart: printedNum,
+              pageNumberEnd: printedNum,
+              pdfPageIndex: pdfIdx,
+            });
+          });
+          segments = ocrSegments;
+          if (ocrTocEntries.length > 0) {
+            extracted.toc = [...extracted.toc, ...ocrTocEntries].slice(0, 120);
+          }
+          extracted.extractionMeta = {
+            totalExtractedPages: Math.max(extracted.totalPages ?? 0, ocrPages.length),
+            tocPagesCount: (extracted.extractionMeta?.tocPagesCount ?? 0) + ocrTocCount,
+            contentPagesCount: ocrSegments.length,
+            ocrPagesCount: ocrPages.length,
+          };
         }
 
         // Audio Transcription via AI Gateway (gemini-3.5-transcribe)
@@ -165,6 +201,29 @@ async function runJobPipeline(
         if (extracted.totalPages && !source.totalPages) {
           await mirqahStore.updateSource(ownerId, sourceId, { totalPages: extracted.totalPages }, 'system_worker');
         }
+        if (extracted.extractionMeta) {
+          const existingReport = source.aiReportJson;
+          await mirqahStore.updateSource(
+            ownerId,
+            sourceId,
+            {
+              aiReportJson: existingReport
+                ? { ...existingReport, extractionMeta: extracted.extractionMeta }
+                : {
+                    summary: source.summary ?? '',
+                    suggestedAcademicNodeIds: [],
+                    suggestedAcademicNodeNames: [],
+                    suggestedTopics: [],
+                    suggestedGlossary: [],
+                    suggestedEdges: [],
+                    extractionMeta: extracted.extractionMeta,
+                    generatedAt: new Date().toISOString(),
+                    modelId: 'extraction-meta',
+                  },
+            },
+            'system_worker'
+          );
+        }
 
         // ==================== STAGE 2: CHUNK ====================
         await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'chunking' }, 'system_worker');
@@ -187,12 +246,19 @@ async function runJobPipeline(
 
     // If local_only_no_ai or cloud AI disabled -> complete lexical indexing cleanly with ZERO outbound AI calls
     if (isLocalOnly || !providerSettings.allowCloudAi) {
+      const localChunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
+      const latestSrc = await mirqahStore.getSourceById(ownerId, sourceId);
+      const gate = evaluateSourceReviewGate({
+        chunks: localChunks,
+        extractionMeta: latestSrc?.aiReportJson?.extractionMeta ?? null,
+        totalPages: latestSrc?.totalPages ?? null,
+      });
       await mirqahStore.updateSource(
         ownerId,
         sourceId,
         {
-          processingStatus: 'completed',
-          reviewStatus: 'approved',
+          processingStatus: gate.canApprove ? 'completed' : 'needs_review',
+          reviewStatus: gate.canApprove ? 'approved' : 'pending',
         },
         'system_worker'
       );
@@ -248,9 +314,16 @@ async function runJobPipeline(
     // ==================== STAGE 4: ANALYZE & GRAPH EXTRACTION (gemini-4-hydrogen) ====================
     if (stage === 'analyze') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'analyzing' }, 'system_worker');
-      const chunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
+      const allChunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
+      // Exclude any TOC-like chunks from scholarly topic analysis
+      const chunks = allChunks.filter((c) => !isTocLikeChunkText(c.originalText));
       if (chunks.length > 0) {
+        const latestSource = await mirqahStore.getSourceById(ownerId, sourceId);
+        const existingExtractionMeta = latestSource?.aiReportJson?.extractionMeta;
         const report = await runGeminiScholarlyAnalysis(ownerId, sourceId, jobId, source.title, chunks);
+        if (existingExtractionMeta) {
+          report.extractionMeta = existingExtractionMeta;
+        }
         await mirqahStore.updateSource(
           ownerId,
           sourceId,

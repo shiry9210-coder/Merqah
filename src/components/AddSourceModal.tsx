@@ -85,6 +85,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             {
               volumeNumber: parsedVolumeNumber,
               volumeLabel: volumeLabel.trim() || null,
+              allowOcrFallback: privacyMode === 'standard',
               isAr,
             },
             (msg) => setProgressText(files.length > 1 ? `(${i + 1}/${files.length}) ${msg}` : msg)
@@ -99,7 +100,7 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
             continue;
           }
 
-          if (extracted.segments.length === 0) {
+          if (extracted.segments.length === 0 && extracted.toc.length === 0) {
             throw new Error(
               isAr
                 ? `لم يُعثر على نص قابل للاستخراج داخل الملف: ${file.name}`
@@ -142,9 +143,10 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
               academicNodeIds: selectedNodeIds,
               collectionIds: selectedCollectionIds,
               tagNames,
-              segments: batches[0],
+              segments: batches[0] ?? [],
               toc: extracted.toc,
-              finalize: batches.length === 1,
+              extractionMeta: extracted.extractionMeta,
+              finalize: batches.length <= 1,
             },
           });
 

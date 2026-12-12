@@ -2,12 +2,28 @@ import { createRequire } from 'node:module';
 import JSZip from 'jszip';
 import mammoth from 'mammoth';
 import type { PageSegment } from '../utils/arabic.js';
+import {
+  classifyPageKind,
+  extractPrintedPageNumber,
+  reconstructArabicPdfPage,
+  scoreArabicTextQuality,
+  type PositionedPdfItem,
+  type SourceExtractionMeta,
+} from '../../shared/arabicPdfCleanup.js';
 
 const require = createRequire(import.meta.url);
+type PdfTextItemRaw = {
+  str?: string;
+  transform?: number[];
+  width?: number;
+  height?: number;
+  hasEOL?: boolean;
+  dir?: string;
+};
 type PdfParseFn = (
   dataBuffer: Buffer,
   options?: {
-    pagerender?: (pageData: { getTextContent: () => Promise<{ items: Array<{ str?: string }> }> }) => Promise<string>;
+    pagerender?: (pageData: { getTextContent: () => Promise<{ items: PdfTextItemRaw[] }> }) => Promise<string>;
   }
 ) => Promise<{ text?: string; numpages?: number }>;
 
@@ -26,6 +42,7 @@ export interface ExtractionOutput {
   totalPages: number | null;
   requiresAiOcr: boolean;
   requiresAiTranscription: boolean;
+  extractionMeta?: SourceExtractionMeta;
 }
 
 function stripXmlTags(xml: string): string {
@@ -46,7 +63,11 @@ function stripXmlTags(xml: string): string {
     .trim();
 }
 
-function detectHeadingsFromText(text: string, pageNum: number | null): Array<{
+function detectHeadingsFromText(
+  text: string,
+  printedPageNum: number | null,
+  pdfPageIndex: number | null = null
+): Array<{
   headingLevel: number;
   title: string;
   pageNumberStart: number | null;
@@ -66,8 +87,8 @@ function detectHeadingsFromText(text: string, pageNum: number | null): Array<{
       headings.push({
         headingLevel: mdMatch[1].length,
         title: mdMatch[2].trim(),
-        pageNumberStart: pageNum,
-        pdfPageIndex: pageNum,
+        pageNumberStart: printedPageNum,
+        pdfPageIndex,
       });
       continue;
     }
@@ -75,8 +96,8 @@ function detectHeadingsFromText(text: string, pageNum: number | null): Array<{
       headings.push({
         headingLevel: /^(الباب|القسم|Chapter)/i.test(line) ? 1 : 2,
         title: line,
-        pageNumberStart: pageNum,
-        pdfPageIndex: pageNum,
+        pageNumberStart: printedPageNum,
+        pdfPageIndex,
       });
     }
   }
@@ -85,7 +106,7 @@ function detectHeadingsFromText(text: string, pageNum: number | null): Array<{
 
 /**
  * Extracts text and exact page/slide locators from PDF, DOCX, PPTX, EPUB, TXT/MD,
- * or flags scanned PDFs / images / audio lectures for AI Gateway OCR / Transcription.
+ * or flags scanned/broken-text PDFs, images, and audio lectures for AI Gateway OCR / Transcription.
  */
 export async function extractDocumentContent(input: {
   buffer?: Buffer;
@@ -109,13 +130,14 @@ export async function extractDocumentContent(input: {
       const pNum = idx + 1;
       segments.push({
         text: cleaned,
+        extractionMethod: 'manual',
         volumeNumber: input.volumeNumber ?? null,
         volumeLabel: input.volumeLabel ?? null,
         pageNumberStart: pNum,
         pageNumberEnd: pNum,
         pdfPageIndex: null,
       });
-      toc.push(...detectHeadingsFromText(cleaned, pNum));
+      toc.push(...detectHeadingsFromText(cleaned, pNum, null));
     });
     return {
       segments,
@@ -158,20 +180,28 @@ export async function extractDocumentContent(input: {
     };
   }
 
-  // 4) PDF -> Page-by-page extraction preserving exact pdfPageIndex + printed page number
+  // 4) PDF -> Page-by-page geometric Arabic extraction + TOC exclusion + strict printed page separation
   if (mime === 'application/pdf' || ext === 'pdf') {
     const pageTexts: string[] = [];
     let data: { text?: string; numpages?: number } = {};
     try {
       const pdfParse = getPdfParse();
       data = await pdfParse(input.buffer, {
-        pagerender: async (pageData: { getTextContent: () => Promise<{ items: Array<{ str?: string }> }> }) => {
+        pagerender: async (pageData) => {
           const tc = await pageData.getTextContent();
-          const text = tc.items
-            .map((item) => item.str ?? '')
-            .join(' ')
-            .replace(/\s+/g, ' ')
-            .trim();
+          const positioned: PositionedPdfItem[] = (tc.items ?? []).map((it) => {
+            const tr = Array.isArray(it.transform) ? it.transform : [1, 0, 0, 10, 0, 0];
+            return {
+              str: it.str ?? '',
+              x: Number(tr[4] ?? 0),
+              y: Number(tr[5] ?? 0),
+              width: Number(it.width ?? 0),
+              height: Number(it.height ?? Math.hypot(tr[2] ?? 0, tr[3] ?? 10) ?? 10),
+              hasEOL: it.hasEOL,
+              dir: it.dir,
+            };
+          });
+          const text = reconstructArabicPdfPage(positioned);
           pageTexts.push(text);
           return text;
         },
@@ -188,6 +218,7 @@ export async function extractDocumentContent(input: {
     }
 
     const pages = pageTexts.length > 0 ? pageTexts : [data.text ?? ''];
+    const totalPages = data.numpages || pages.length || 1;
     const totalChars = pages.reduce((acc, p) => acc + p.trim().length, 0);
 
     // If PDF contains virtually no selectable text, flag for OCR
@@ -195,7 +226,7 @@ export async function extractDocumentContent(input: {
       return {
         segments: [],
         toc: [],
-        totalPages: data.numpages || pages.length || 1,
+        totalPages,
         requiresAiOcr: true,
         requiresAiTranscription: false,
       };
@@ -203,30 +234,80 @@ export async function extractDocumentContent(input: {
 
     const segments: PageSegment[] = [];
     const toc: ExtractionOutput['toc'] = [];
+    const tocPageIndexes: number[] = [];
+    let weakContentPages = 0;
+
     pages.forEach((pText, idx) => {
       const cleaned = pText.trim();
       if (!cleaned) return;
       const pdfIndex = idx + 1;
-      // Detect printed Arabic/Western page number at top/bottom edge if present, else fall back to pdfIndex
-      const printedMatch = /^(?:ص\s*)?(\d{1,4})\b/.exec(cleaned);
-      const printedNum = printedMatch ? Number(printedMatch[1]) : pdfIndex;
+
+      // Classify TOC vs content BEFORE indexing
+      const kindInfo = classifyPageKind(cleaned, pdfIndex, totalPages);
+      if (kindInfo.kind === 'toc') {
+        tocPageIndexes.push(pdfIndex);
+        if (toc.length < 120) {
+          toc.push(...kindInfo.parsedTocEntries);
+        }
+        return; // Strictly exclude TOC pages from searchable/topic content segments
+      }
+
+      const quality = scoreArabicTextQuality(cleaned, input.filename ?? '');
+      if (quality.isWeak) {
+        weakContentPages += 1;
+      }
+
+      // Strictly separate printed page number from PDF file page index (null if unknown!)
+      const printedNum = extractPrintedPageNumber(cleaned, totalPages);
       segments.push({
         text: cleaned,
+        pageKind: 'content',
+        extractionMethod: 'text_layer',
         volumeNumber: input.volumeNumber ?? null,
         volumeLabel: input.volumeLabel ?? null,
-        pageNumberStart: printedNum > 0 && printedNum < 10000 ? printedNum : pdfIndex,
-        pageNumberEnd: printedNum > 0 && printedNum < 10000 ? printedNum : pdfIndex,
+        pageNumberStart: printedNum,
+        pageNumberEnd: printedNum,
         pdfPageIndex: pdfIndex,
       });
-      toc.push(...detectHeadingsFromText(cleaned, pdfIndex));
+
+      if (toc.length < 120) {
+        toc.push(...detectHeadingsFromText(cleaned, printedNum, pdfIndex));
+      }
     });
+
+    // If majority of extracted content pages have weak/broken Arabic text layer, trigger AI OCR fallback on small PDFs
+    const contentRatioWeak =
+      segments.length > 0 && weakContentPages / segments.length >= 0.5;
+    if (contentRatioWeak && input.buffer.length <= 4 * 1024 * 1024) {
+      return {
+        segments: [],
+        toc: toc.slice(0, 120),
+        totalPages,
+        requiresAiOcr: true,
+        requiresAiTranscription: false,
+        extractionMeta: {
+          totalExtractedPages: totalPages,
+          tocPagesCount: tocPageIndexes.length,
+          contentPagesCount: segments.length,
+          ocrPagesCount: 0,
+          tocPageIndexes,
+        },
+      };
+    }
 
     return {
       segments,
-      toc: toc.slice(0, 80),
-      totalPages: data.numpages || segments.length,
+      toc: toc.slice(0, 120),
+      totalPages,
       requiresAiOcr: false,
       requiresAiTranscription: false,
+      extractionMeta: {
+        totalExtractedPages: totalPages,
+        tocPagesCount: tocPageIndexes.length,
+        contentPagesCount: segments.length,
+        ocrPagesCount: 0,
+        tocPageIndexes,
+      },
     };
   }
 

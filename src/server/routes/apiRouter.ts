@@ -13,10 +13,17 @@ import { activeStore as mirqahStore } from '../store/store.js';
 import { objectStorage } from '../storage/objectStoragePort.js';
 import { chunkSegments, sha256Buffer, validateSafeExternalUrl } from '../utils/arabic.js';
 import { processNextAvailableJobs, triggerWorkerSoon } from '../worker/ingestionWorker.js';
-import { AiGatewayError, embedTextThroughGateway } from '../ai/aiGateway.js';
-import { getGeminiApiKey } from '../ai/geminiClient.js';
+import { AiGatewayError, embedTextThroughGateway, executeViaAiGateway } from '../ai/aiGateway.js';
+import { GEMINI_MODELS, getGeminiApiKey, getGeminiClient } from '../ai/geminiClient.js';
 import { checkDatabaseHealth } from '../../db/connection.js';
 import type { SourceType } from '../../shared/types.js';
+import {
+  classifyPageKind,
+  evaluateSourceReviewGate,
+  extractPrintedPageNumber,
+  normalizeArabicPresentationForms,
+  scoreArabicTextQuality,
+} from '../../shared/arabicPdfCleanup.js';
 
 const router = express.Router();
 
@@ -440,7 +447,75 @@ router.get('/library/sources/:id', requireAuth, async (req: AuthenticatedRequest
       mirqahStore.listIngestionJobs(req.verifiedUserId!),
     ]);
     const jobs = allJobs.filter((j) => j.sourceId === sourceId);
-    res.json({ source, chunks, toc, jobs });
+    const reviewGate = evaluateSourceReviewGate({
+      chunks,
+      extractionMeta: source.aiReportJson?.extractionMeta ?? null,
+      totalPages: source.totalPages,
+    });
+    res.json({ source, chunks, toc, jobs, reviewGate });
+  } catch (err) {
+    handleError(err, res);
+  }
+});
+
+const ocrPageSchema = z.object({
+  imageBase64: z.string().min(40).max(3_800_000),
+  mimeType: z.enum(['image/jpeg', 'image/png', 'image/webp']).default('image/jpeg'),
+  pdfPageIndex: z.number().int().positive().max(20_000).optional(),
+  sourceKey: z.string().max(120).optional(),
+});
+
+router.post('/library/sources/ocr-page', requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const body = ocrPageSchema.parse(req.body);
+    const ownerId = req.verifiedUserId!;
+    const cleanBase64 = body.imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+    const imgHash = sha256Buffer(cleanBase64).slice(0, 16);
+
+    const ocrText = await executeViaAiGateway<string>({
+      verifiedUserId: ownerId,
+      logicalKey: `ocr-page:${ownerId}:${body.sourceKey ?? imgHash}:p${body.pdfPageIndex ?? 0}:${imgHash}`,
+      operationType: 'ocr',
+      modelId: GEMINI_MODELS.FAST_LITE,
+      estimatedInputTokens: 1200,
+      estimatedOutputTokens: 1400,
+      timeoutMs: 45_000,
+      execute: async () => {
+        const ai = getGeminiClient();
+        const response = await ai.models.generateContent({
+          model: GEMINI_MODELS.FAST_LITE,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: body.mimeType,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: 'أنت محرك تعرف ضوئي (OCR) عربي دقيق للكتب والأبحاث العلمية. استخرج النص الظاهر في صورة هذه الصفحة بحرفية وأمانة تامة باللغة العربية السليمة دون فصل «ال» عن الكلمات، ودون لصق الكلمات أو تكرار حروف، ودون اختصار أو إضافة أو تلخيص. حافظ على الفقرات والعناوين كما هي، وإذا ظهر رقم الصفحة المطبوع في أعلى أو أسفل الصفحة اكتبه في سطر مستقل في آخر النص كما هو مطبوع، وإلا فلا تخترع رقم صفحة.',
+              },
+            ],
+          },
+        });
+        return {
+          result: normalizeArabicPresentationForms(response.text?.trim() ?? ''),
+          usageMetadata: response.usageMetadata,
+        };
+      },
+    });
+
+    const quality = scoreArabicTextQuality(ocrText);
+    const pageClass = classifyPageKind(ocrText, body.pdfPageIndex ?? null, null);
+    const printedPageNumber = extractPrintedPageNumber(ocrText, null);
+
+    res.json({
+      text: ocrText,
+      quality,
+      pageKind: pageClass.kind,
+      parsedTocEntries: pageClass.parsedTocEntries,
+      printedPageNumber,
+    });
   } catch (err) {
     handleError(err, res);
   }
@@ -662,6 +737,8 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
 
 const extractedSegmentSchema = z.object({
   text: z.string().min(1),
+  pageKind: z.enum(['content', 'toc']).optional(),
+  extractionMethod: z.enum(['text_layer', 'page_image_ocr', 'manual']).optional(),
   volumeNumber: z.number().int().positive().nullable().optional(),
   volumeLabel: z.string().max(80).nullable().optional(),
   partTitle: z.string().max(200).nullable().optional(),
@@ -678,6 +755,16 @@ const extractedTocSchema = z.object({
   pageNumberStart: z.number().int().positive().nullable().optional(),
   pdfPageIndex: z.number().int().positive().nullable().optional(),
 });
+
+const extractionMetaSchema = z
+  .object({
+    totalExtractedPages: z.number().int().nonnegative().optional(),
+    tocPagesCount: z.number().int().nonnegative().optional(),
+    contentPagesCount: z.number().int().nonnegative().optional(),
+    ocrPagesCount: z.number().int().nonnegative().optional(),
+    tocPageIndexes: z.array(z.number().int().positive()).max(500).optional(),
+  })
+  .optional();
 
 const importExtractedSchema = z.object({
   title: z.string().min(1).max(240),
@@ -698,8 +785,9 @@ const importExtractedSchema = z.object({
   academicNodeIds: z.array(z.string().uuid()).optional(),
   collectionIds: z.array(z.string().uuid()).optional(),
   tagNames: z.array(z.string().max(60)).optional(),
-  segments: z.array(extractedSegmentSchema).min(1),
-  toc: z.array(extractedTocSchema).max(120).optional(),
+  segments: z.array(extractedSegmentSchema),
+  toc: z.array(extractedTocSchema).max(200).optional(),
+  extractionMeta: extractionMetaSchema,
   finalize: z.boolean().default(true),
 });
 
@@ -736,15 +824,59 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
       tagNames: body.tagNames,
     });
 
-    if (body.totalPages) {
-      await mirqahStore.updateSource(ownerId, src.id, { totalPages: body.totalPages }, 'system_worker');
+    // Server-side TOC separation safeguard: filter out any TOC segments and capture their TOC entries
+    const contentSegments = [];
+    const mergedToc = [...(body.toc ?? [])];
+    let serverDetectedTocPages = 0;
+
+    for (const seg of body.segments) {
+      const cls =
+        seg.pageKind === 'toc'
+          ? { kind: 'toc' as const, parsedTocEntries: classifyPageKind(seg.text, seg.pdfPageIndex ?? null, body.totalPages ?? null).parsedTocEntries }
+          : classifyPageKind(seg.text, seg.pdfPageIndex ?? null, body.totalPages ?? null);
+      if (cls.kind === 'toc') {
+        serverDetectedTocPages += 1;
+        if (mergedToc.length < 200) {
+          mergedToc.push(...cls.parsedTocEntries);
+        }
+        continue;
+      }
+      contentSegments.push(seg);
     }
 
-    if (body.toc && body.toc.length > 0) {
+    const extractionMeta = {
+      totalExtractedPages: body.extractionMeta?.totalExtractedPages ?? body.totalPages ?? body.segments.length,
+      tocPagesCount: Math.max(body.extractionMeta?.tocPagesCount ?? 0, serverDetectedTocPages),
+      contentPagesCount: body.extractionMeta?.contentPagesCount ?? contentSegments.length,
+      ocrPagesCount: body.extractionMeta?.ocrPagesCount ?? contentSegments.filter((s) => s.extractionMethod === 'page_image_ocr').length,
+      tocPageIndexes: body.extractionMeta?.tocPageIndexes ?? [],
+    };
+
+    await mirqahStore.updateSource(
+      ownerId,
+      src.id,
+      {
+        ...(body.totalPages ? { totalPages: body.totalPages } : {}),
+        aiReportJson: {
+          summary: '',
+          suggestedAcademicNodeIds: [],
+          suggestedAcademicNodeNames: [],
+          suggestedTopics: [],
+          suggestedGlossary: [],
+          suggestedEdges: [],
+          extractionMeta,
+          generatedAt: new Date().toISOString(),
+          modelId: 'extraction-meta',
+        },
+      },
+      'system_worker'
+    );
+
+    if (mergedToc.length > 0) {
       await mirqahStore.replaceSourceToc(
         ownerId,
         src.id,
-        body.toc.map((t) => ({
+        mergedToc.slice(0, 200).map((t) => ({
           headingLevel: t.headingLevel,
           title: t.title,
           pageNumberStart: t.pageNumberStart ?? null,
@@ -753,7 +885,7 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
       );
     }
 
-    const drafts = chunkSegments(body.segments, 1150);
+    const drafts = chunkSegments(contentSegments, 1150);
     if (drafts.length > 0) {
       await mirqahStore.upsertSourceChunks(ownerId, src.id, drafts);
     }
@@ -770,10 +902,19 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
       }
     }
 
+    const reviewGate = evaluateSourceReviewGate({
+      chunks: drafts,
+      extractionMeta,
+      totalPages: body.totalPages ?? null,
+    });
+
     res.status(201).json({
       duplicate: false,
       source: src,
       chunksCreated: drafts.length,
+      tocPagesExcluded: extractionMeta.tocPagesCount,
+      ocrPagesCount: extractionMeta.ocrPagesCount,
+      reviewGate,
       job,
     });
   } catch (err) {
@@ -852,9 +993,37 @@ router.patch('/library/sources/:id', requireAuth, async (req: AuthenticatedReque
       tagNames: z.array(z.string().max(60)).optional(),
     });
     const patch = schema.parse(req.body);
+    const ownerId = req.verifiedUserId!;
+    const sourceId = String(req.params.id);
+
+    // Server-side Review Gate enforcement: block approval if chunks have low quality or excessive TOC ratio
+    if (patch.reviewStatus === 'approved') {
+      const [existingSource, chunks] = await Promise.all([
+        mirqahStore.getSourceById(ownerId, sourceId),
+        mirqahStore.listSourceChunks(ownerId, sourceId),
+      ]);
+      if (!existingSource) {
+        res.status(404).json({ error: 'المصدر غير موجود' });
+        return;
+      }
+      const reviewGate = evaluateSourceReviewGate({
+        chunks,
+        extractionMeta: existingSource.aiReportJson?.extractionMeta ?? null,
+        totalPages: existingSource.totalPages,
+      });
+      if (!reviewGate.canApprove) {
+        res.status(422).json({
+          error: `تعذر اعتماد التقرير: ${reviewGate.blockReasonsAr.join(' • ')}`,
+          code: 'REVIEW_GATE_BLOCKED',
+          reviewGate,
+        });
+        return;
+      }
+    }
+
     const updated = await mirqahStore.updateSource(
-      req.verifiedUserId!,
-      String(req.params.id),
+      ownerId,
+      sourceId,
       {
         ...patch,
         ...(patch.reviewStatus === 'approved' || patch.reviewStatus === 'edited'

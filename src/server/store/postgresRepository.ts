@@ -45,7 +45,13 @@ import type {
   UsageDashboardPayload,
   UserAiProviderSettings,
   VerificationStatus,
+  ChunkExtractionMethod,
+  ChunkQualityFlag,
 } from '../../shared/types.js';
+import {
+  isTocLikeChunkText,
+  scoreArabicTextQuality,
+} from '../../shared/arabicPdfCleanup.js';
 import {
   isPostgresConfigured,
   withRoleTransaction,
@@ -158,6 +164,16 @@ function mapSourceRow(row: Record<string, unknown>): SourceRecord {
 }
 
 function mapChunkRow(row: Record<string, unknown>): SourceChunk {
+  const originalText = String(row.original_text);
+  const storedScore = toNumOrNull(row.quality_score);
+  const storedFlags = Array.isArray(row.quality_flags)
+    ? (row.quality_flags as ChunkQualityFlag[])
+    : null;
+  const computed = storedScore === null || storedFlags === null ? scoreArabicTextQuality(originalText) : null;
+  const rawMethod = String(row.extraction_method ?? 'text_layer');
+  const extractionMethod: ChunkExtractionMethod =
+    rawMethod === 'page_image_ocr' || rawMethod === 'manual' ? rawMethod : 'text_layer';
+
   return {
     id: String(row.id),
     ownerId: String(row.owner_id),
@@ -178,9 +194,12 @@ function mapChunkRow(row: Record<string, unknown>): SourceChunk {
     startTimeMs: toNumOrNull(row.start_time_ms),
     endTimeMs: toNumOrNull(row.end_time_ms),
     locatorDisplay: String(row.locator_display),
-    originalText: String(row.original_text),
+    originalText,
     normalizedText: String(row.normalized_text),
     tokenCount: toNumOrNull(row.token_count),
+    qualityScore: storedScore ?? computed?.score ?? 100,
+    qualityFlags: storedFlags ?? computed?.flags ?? [],
+    extractionMethod,
     createdAt: toIso(row.created_at),
   };
 }
@@ -767,31 +786,37 @@ export class PostgresMirqahStore {
         }))
       );
 
-      const drafts: ChunkDraft[] = sample.pages.map((p, idx) => ({
-        chunkIndex: idx,
-        volumeNumber: sample.volumeNumber,
-        volumeLabel: sample.volumeLabel,
-        partTitle: null,
-        chapterTitle: p.chapterTitle,
-        sectionTitle: null,
-        pageNumberStart: p.pageNumber,
-        pageNumberEnd: p.pageNumber,
-        pdfPageIndex: p.pageNumber >= 1 ? p.pageNumber : null,
-        paragraphIndex: 1,
-        charOffsetStart: 0,
-        charOffsetEnd: p.text.length,
-        startTimeMs: null,
-        endTimeMs: null,
-        locatorDisplay: buildLocatorDisplay({
+      const drafts: ChunkDraft[] = sample.pages.map((p, idx) => {
+        const quality = scoreArabicTextQuality(p.text);
+        return {
+          chunkIndex: idx,
           volumeNumber: sample.volumeNumber,
           volumeLabel: sample.volumeLabel,
+          partTitle: null,
+          chapterTitle: p.chapterTitle,
+          sectionTitle: null,
           pageNumberStart: p.pageNumber,
           pageNumberEnd: p.pageNumber,
-        }),
-        originalText: p.text,
-        normalizedText: normalizeArabicText(p.text),
-        tokenCount: estimateTokenCount(p.text),
-      }));
+          pdfPageIndex: p.pageNumber >= 1 ? p.pageNumber : null,
+          paragraphIndex: 1,
+          charOffsetStart: 0,
+          charOffsetEnd: p.text.length,
+          startTimeMs: null,
+          endTimeMs: null,
+          locatorDisplay: buildLocatorDisplay({
+            volumeNumber: sample.volumeNumber,
+            volumeLabel: sample.volumeLabel,
+            pageNumberStart: p.pageNumber,
+            pageNumberEnd: p.pageNumber,
+          }),
+          originalText: p.text,
+          normalizedText: normalizeArabicText(p.text),
+          tokenCount: estimateTokenCount(p.text),
+          qualityScore: quality.score,
+          qualityFlags: quality.flags,
+          extractionMethod: 'text_layer',
+        };
+      });
 
       const createdChunks = await this.upsertSourceChunks(ownerId, source.id, drafts);
       createdChunks.forEach((ch, idx) => {
@@ -1753,18 +1778,26 @@ export class PostgresMirqahStore {
              owner_id, source_id, chunk_index, volume_number, volume_label,
              part_title, chapter_title, section_title, page_number_start, page_number_end,
              pdf_page_index, paragraph_index, char_offset_start, char_offset_end,
-             start_time_ms, end_time_ms, locator_display, original_text, normalized_text, token_count
+             start_time_ms, end_time_ms, locator_display, original_text, normalized_text, token_count,
+             quality_score, quality_flags, extraction_method
            ) VALUES (
              app_current_user_id(), $1::uuid, $2, $3, $4,
              $5, $6, $7, $8, $9,
              $10, $11, $12, $13,
-             $14, $15, $16, $17, $18, $19
+             $14, $15, $16, $17, $18, $19,
+             $20, $21::jsonb, $22
            )
            ON CONFLICT (owner_id, source_id, chunk_index) DO UPDATE SET
-             locator_display = EXCLUDED.locator_display,
-             original_text   = EXCLUDED.original_text,
-             normalized_text = EXCLUDED.normalized_text,
-             token_count     = EXCLUDED.token_count
+             page_number_start = EXCLUDED.page_number_start,
+             page_number_end   = EXCLUDED.page_number_end,
+             pdf_page_index    = EXCLUDED.pdf_page_index,
+             locator_display   = EXCLUDED.locator_display,
+             original_text     = EXCLUDED.original_text,
+             normalized_text   = EXCLUDED.normalized_text,
+             token_count       = EXCLUDED.token_count,
+             quality_score     = EXCLUDED.quality_score,
+             quality_flags     = EXCLUDED.quality_flags,
+             extraction_method = EXCLUDED.extraction_method
            RETURNING *`,
           [
             sourceId,
@@ -1786,6 +1819,9 @@ export class PostgresMirqahStore {
             d.originalText,
             d.normalizedText,
             d.tokenCount,
+            d.qualityScore,
+            JSON.stringify(d.qualityFlags ?? []),
+            d.extractionMethod ?? 'text_layer',
           ]
         );
         results.push(mapChunkRow(res.rows[0]));
@@ -3483,6 +3519,7 @@ export class PostgresMirqahStore {
             relatedTopics: topicMap.get(cid) ?? [],
           };
         })
+        .filter((h) => !isTocLikeChunkText(h.originalText))
         .sort((a, b) => b.rrfScore - a.rrfScore)
         .slice(0, limit);
 

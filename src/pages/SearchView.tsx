@@ -94,7 +94,15 @@ export const SearchView: React.FC<SearchViewProps> = ({
             )}
             <span>·</span>
             <span className="font-mono-num text-[var(--accent-gold)] font-medium">
-              {hit.locatorDisplay}
+              {hit.pageNumberStart !== null
+                ? isAr
+                  ? `ص ${hit.pageNumberStart}${hit.pageNumberEnd && hit.pageNumberEnd !== hit.pageNumberStart ? `–${hit.pageNumberEnd}` : ''}`
+                  : `p. ${hit.pageNumberStart}`
+                : hit.pdfPageIndex !== null
+                  ? isAr
+                    ? 'ص غير محدد'
+                    : 'Printed page: Unspecified'
+                  : hit.locatorDisplay}
             </span>
           </div>
         </div>
