@@ -43,6 +43,7 @@ export interface ExtractionOutput {
   requiresAiOcr: boolean;
   requiresAiTranscription: boolean;
   extractionMeta?: SourceExtractionMeta;
+  preOcrPageTexts?: Array<{ pdfPageIndex: number; text: string }>;
 }
 
 function stripXmlTags(xml: string): string {
@@ -285,6 +286,10 @@ export async function extractDocumentContent(input: {
         totalPages,
         requiresAiOcr: true,
         requiresAiTranscription: false,
+        preOcrPageTexts: pages.map((text, idx) => ({
+          pdfPageIndex: idx + 1,
+          text: text.trim(),
+        })),
         extractionMeta: {
           totalExtractedPages: totalPages,
           tocPagesCount: tocPageIndexes.length,

@@ -172,7 +172,9 @@ function mapChunkRow(row: Record<string, unknown>): SourceChunk {
   const computed = storedScore === null || storedFlags === null ? scoreArabicTextQuality(originalText) : null;
   const rawMethod = String(row.extraction_method ?? 'text_layer');
   const extractionMethod: ChunkExtractionMethod =
-    rawMethod === 'page_image_ocr' || rawMethod === 'manual' ? rawMethod : 'text_layer';
+    rawMethod === 'ocr_transcribed' || rawMethod === 'page_image_ocr' || rawMethod === 'manual'
+      ? rawMethod
+      : 'text_layer';
 
   return {
     id: String(row.id),
@@ -2679,15 +2681,16 @@ export class PostgresMirqahStore {
     ownerId: string,
     sourceId: string,
     batchId: string | null = null,
-    initialStage: IngestionStage = 'extract'
+    initialStage: IngestionStage = 'extract',
+    initialCursorJson: Record<string, unknown> = {}
   ): Promise<IngestionJob> {
     try {
       return await withUserTransaction(ownerId, 'app', async ({ client }) => {
         const res = await client.query<Record<string, unknown>>(
-          `INSERT INTO ingestion_jobs (owner_id, batch_id, source_id, status, current_stage, progress_pct)
-           VALUES (app_current_user_id(), $1::uuid, $2::uuid, 'queued', $3, 0)
+          `INSERT INTO ingestion_jobs (owner_id, batch_id, source_id, status, current_stage, progress_pct, stage_cursor_json)
+           VALUES (app_current_user_id(), $1::uuid, $2::uuid, 'queued', $3, 0, $4::jsonb)
            RETURNING *`,
-          [batchId, sourceId, initialStage]
+          [batchId, sourceId, initialStage, JSON.stringify(initialCursorJson)]
         );
         return mapJobRow(res.rows[0]);
       });
@@ -2730,6 +2733,21 @@ export class PostgresMirqahStore {
         [claimed.job_id]
       );
       return res.rows[0] ? mapJobRow(res.rows[0]) : null;
+    });
+  }
+
+  public async renewIngestionJobLease(
+    ownerId: string,
+    jobId: string,
+    leaseToken: string,
+    leaseSeconds = 180
+  ): Promise<boolean> {
+    return withUserTransaction(ownerId, 'app', async ({ client }) => {
+      const res = await client.query<{ ok: boolean }>(
+        'SELECT renew_ingestion_job_lease($1::uuid, $2::uuid, $3) AS ok',
+        [jobId, leaseToken, leaseSeconds]
+      );
+      return Boolean(res.rows[0]?.ok);
     });
   }
 
@@ -2880,15 +2898,58 @@ export class PostgresMirqahStore {
     const month = utcMonthStr(now);
 
     return this.runInMeteringTx(ownerId, async (client) => {
-      // Expire stale 'reserved' reservations ONLY (NEVER 'uncertain_hold'!)
-      await client.query(
+      // If the server terminated mid-request before TX-2 settled a 'reserved' row,
+      // NEVER release it silently: promote it to non-expiring 'uncertain_hold' and log an unconfirmed usage row.
+      const orphanedRes = await client.query<{
+        id: string;
+        operation_id: string;
+        attempt_id: string;
+        reserved_tokens: string;
+      }>(
         `UPDATE ai_quota_reservations
-         SET status = 'expired', settled_at = now()
+         SET status = 'uncertain_hold', expires_at = NULL
          WHERE owner_id = app_current_user_id()
            AND status = 'reserved'
            AND expires_at IS NOT NULL
-           AND expires_at <= now()`
+           AND expires_at <= now()
+         RETURNING id, operation_id, attempt_id, reserved_tokens::text`
       );
+
+      for (const orph of orphanedRes.rows) {
+        await client.query(
+          `UPDATE ai_operation_attempts
+           SET status = 'timeout_unknown_outcome',
+               error_code = COALESCE(error_code, 'SERVER_TERMINATED_BEFORE_SETTLEMENT'),
+               completed_at = COALESCE(completed_at, now())
+           WHERE owner_id = app_current_user_id() AND id = $1::uuid`,
+          [orph.attempt_id]
+        );
+        await client.query(
+          `UPDATE ai_operations
+           SET status = 'needs_reconciliation', updated_at = now()
+           WHERE owner_id = app_current_user_id() AND id = $1::uuid`,
+          [orph.operation_id]
+        );
+        await client.query(
+          `INSERT INTO ai_usage_logs (
+             owner_id, operation_id, attempt_id, provider, model_id, model_version,
+             operation_type, key_source, usage_certainty,
+             input_tokens_total, output_tokens_total, unconfirmed_reserved_tokens,
+             service_tier_at_call, estimated_cost_usd, reference_paid_cost_usd, status
+           )
+           SELECT
+             app_current_user_id(), op.id, att.id, att.provider, att.model_id, 'default',
+             op.operation_type, 'platform', 'unknown_timeout',
+             NULL, NULL, $3::int,
+             att.service_tier, NULL, NULL, 'timeout_unknown_outcome'
+           FROM ai_operations op
+           JOIN ai_operation_attempts att
+             ON att.owner_id = op.owner_id AND att.operation_id = op.id AND att.id = $2::uuid
+           WHERE op.owner_id = app_current_user_id() AND op.id = $1::uuid
+           ON CONFLICT (owner_id, attempt_id) DO NOTHING`,
+          [orph.operation_id, orph.attempt_id, Math.max(0, Number(orph.reserved_tokens ?? 0))]
+        );
+      }
 
       const logAgg = await client.query<{
         daily_reqs: string;
@@ -2927,7 +2988,7 @@ export class PostgresMirqahStore {
            COALESCE(SUM(reserved_tokens) FILTER (WHERE quota_day_utc = $1::date), 0)::text AS daily_tokens,
            COALESCE(SUM(reserved_tokens), 0)::text AS monthly_tokens,
            COALESCE(SUM(reserved_estimated_cost_usd), 0)::text AS monthly_est_cost,
-           COALESCE(SUM(reserved_tokens) FILTER (WHERE status = 'reserved'), 0)::text AS active_reserved_tokens,
+           COALESCE(SUM(reserved_tokens) FILTER (WHERE status IN ('reserved','uncertain_hold')), 0)::text AS active_reserved_tokens,
            COUNT(*) FILTER (WHERE status = 'uncertain_hold')::text AS uncertain_hold_count
          FROM ai_quota_reservations
          WHERE owner_id = app_current_user_id()
@@ -2955,6 +3016,62 @@ export class PostgresMirqahStore {
         activeReservedTokens: Number(r?.active_reserved_tokens ?? 0),
         uncertainHoldCount: Number(r?.uncertain_hold_count ?? 0),
       };
+    });
+  }
+
+  public async countRecentAiAttemptsLastMinute(
+    ownerId: string,
+    now = new Date()
+  ): Promise<{ count: number; retryAfterSeconds: number }> {
+    return this.runInMeteringTx(ownerId, async (client) => {
+      const res = await client.query<{ cnt: string; oldest_dispatched_at: string | null }>(
+        `SELECT
+           COUNT(*)::text AS cnt,
+           MIN(dispatched_at)::text AS oldest_dispatched_at
+         FROM ai_operation_attempts
+         WHERE owner_id = app_current_user_id()
+           AND dispatched_at >= ($1::timestamptz - interval '60 seconds')
+           AND status NOT IN ('quota_blocked', 'failed_pre_call')`,
+        [now.toISOString()]
+      );
+      const count = Number(res.rows[0]?.cnt ?? 0);
+      const oldestRaw = res.rows[0]?.oldest_dispatched_at;
+      let retryAfterSeconds = 60;
+      if (oldestRaw) {
+        const oldestMs = new Date(oldestRaw).getTime();
+        if (Number.isFinite(oldestMs)) {
+          retryAfterSeconds = Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - now.getTime()) / 1000)));
+        }
+      }
+      return { count, retryAfterSeconds };
+    });
+  }
+
+  public async countPlatformAiAttemptsLastMinute(
+    ownerId: string,
+    now = new Date()
+  ): Promise<{ count: number; retryAfterSeconds: number }> {
+    return this.runInMeteringTx(ownerId, async (client) => {
+      const res = await client.query<{ attempt_count: string; oldest_dispatched_at: string | null }>(
+        `SELECT
+           attempt_count::text AS attempt_count,
+           oldest_dispatched_at::text AS oldest_dispatched_at
+         FROM count_platform_ai_attempts_last_minute($1::timestamptz)`,
+        [now.toISOString()]
+      );
+      const count = Number(res.rows[0]?.attempt_count ?? 0);
+      const oldestRaw = res.rows[0]?.oldest_dispatched_at;
+      let retryAfterSeconds = 60;
+      if (oldestRaw) {
+        const oldestMs = new Date(oldestRaw).getTime();
+        if (Number.isFinite(oldestMs)) {
+          retryAfterSeconds = Math.max(
+            1,
+            Math.min(60, Math.ceil((oldestMs + 60_000 - now.getTime()) / 1000))
+          );
+        }
+      }
+      return { count, retryAfterSeconds };
     });
   }
 
@@ -3028,6 +3145,7 @@ export class PostgresMirqahStore {
         [input.operationId]
       );
       const attemptNo = Math.min(5, cntRes.rows[0]?.next_no ?? 1);
+      const effectiveStatus = input.status ?? 'dispatched';
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO ai_operation_attempts (
            owner_id, operation_id, attempt_no, provider, model_id, service_tier, status, error_code, completed_at
@@ -3041,10 +3159,19 @@ export class PostgresMirqahStore {
           input.provider,
           input.modelId,
           input.serviceTier,
-          input.status ?? 'dispatched',
+          effectiveStatus,
           input.errorCode ?? null,
         ]
       );
+      if (effectiveStatus !== 'quota_blocked' && effectiveStatus !== 'failed_pre_call') {
+        await client.query(
+          `INSERT INTO public.platform_ai_rate_window (model_id) VALUES ($1)`,
+          [input.modelId]
+        );
+        await client.query(
+          `DELETE FROM public.platform_ai_rate_window WHERE dispatched_at < (now() - interval '5 minutes')`
+        );
+      }
       const r = res.rows[0];
       return {
         id: String(r.id),

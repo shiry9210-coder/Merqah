@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Play, Pause, RotateCcw, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { JOB_STATUS_LABELS, STAGE_LABELS } from '../i18n/messages';
@@ -18,12 +18,10 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const isAr = locale === 'ar';
   const [jobs, setJobs] = useState<IngestionJob[]>([]);
   const [loading, setLoading] = useState(true);
-  const [runningWorker, setRunningWorker] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
   const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null);
-  const autoWorkerBusyRef = useRef(false);
 
   const loadJobs = async () => {
     setLoading(true);
@@ -41,41 +39,22 @@ export const QueueView: React.FC<QueueViewProps> = ({
     void loadJobs();
   }, []);
 
+  // Poll job status strictly from PostgreSQL (GET /api/jobs); standalone worker.ts executes the jobs.
   useEffect(() => {
     const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
     if (!hasActive) return;
-
-    // On serverless hosts (Vercel), kick off queued jobs automatically while user watches the queue
-    const hasQueued = jobs.some((j) => j.status === 'queued');
-    if (hasQueued && !autoWorkerBusyRef.current) {
-      autoWorkerBusyRef.current = true;
-      void apiRequest('/api/jobs/run', { method: 'POST' })
-        .catch(() => {})
-        .finally(() => {
-          autoWorkerBusyRef.current = false;
-        });
-    }
 
     const timer = setInterval(() => {
       void apiRequest<{ jobs: IngestionJob[] }>('/api/jobs')
         .then((res) => {
           setJobs(res.jobs);
-          const stillQueued = res.jobs.some((j) => j.status === 'queued');
-          if (stillQueued && !autoWorkerBusyRef.current) {
-            autoWorkerBusyRef.current = true;
-            void apiRequest('/api/jobs/run', { method: 'POST' })
-              .catch(() => {})
-              .finally(() => {
-                autoWorkerBusyRef.current = false;
-              });
-          }
           const stillActive = res.jobs.some((j) => j.status === 'queued' || j.status === 'running');
           if (!stillActive) {
             void onRefreshGlobal();
           }
         })
         .catch(() => {});
-    }, 3500);
+    }, 3000);
     return () => clearInterval(timer);
   }, [jobs, onRefreshGlobal]);
 
@@ -107,34 +86,6 @@ export const QueueView: React.FC<QueueViewProps> = ({
     }
   };
 
-  const handleTriggerWorker = async () => {
-    setRunningWorker(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await apiRequest<{ processed: number }>('/api/jobs/run', { method: 'POST' });
-      await loadJobs();
-      await onRefreshGlobal();
-      if (res.processed === 0) {
-        setNotice(
-          isAr
-            ? 'لا توجد مهام في الانتظار حاليًا. إذا كانت هناك مهمة متوقفة عند 0% من رفع قديم، اضغطي «إيقاف مؤقت» ثم «استئناف» أو احذفي المصدر وأعيدي رفعه.'
-            : 'No queued jobs ready right now. If an older job is stuck at 0%, pause and resume it or re-upload the source.'
-        );
-      } else {
-        setNotice(
-          isAr
-            ? `تمت معالجة ${res.processed} مهمة بنجاح.`
-            : `Processed ${res.processed} job(s).`
-        );
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تشغيل المعالج');
-    } finally {
-      setRunningWorker(false);
-    }
-  };
-
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -144,8 +95,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
           </h2>
           <p className="text-xs text-[var(--ink-secondary)]">
             {isAr
-              ? 'مراحل حتمية محفوظة النقاط: استخراج ← تقطيع ← تضمين 768d ← تحليل علمي ← ربط الشبكة'
-              : 'Checkpointed stages: extract → chunk → embed (768d) → analyze → link_graph'}
+              ? 'مراحل حتمية محفوظة النقاط تُنفَّذ عبر العامل المستقل (npm run worker) وتُحدَّث حالتها مباشرة من قاعدة البيانات.'
+              : 'Checkpointed stages executed by the standalone worker (npm run worker); status is queried live from PostgreSQL.'}
           </p>
         </div>
 
@@ -153,25 +104,10 @@ export const QueueView: React.FC<QueueViewProps> = ({
           <button
             type="button"
             onClick={() => void loadJobs()}
-            className="px-3 py-1.5 text-xs rounded-md border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)] flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            {isAr ? 'تحديث' : 'Refresh'}
-          </button>
-          <button
-            type="button"
-            disabled={runningWorker}
-            onClick={() => void handleTriggerWorker()}
-            className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[var(--accent-emerald)] hover:bg-[var(--accent-emerald-hover)] text-white disabled:opacity-60 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {runningWorker
-              ? isAr
-                ? 'جاري التشغيل...'
-                : 'Running...'
-              : isAr
-                ? 'تشغيل دورة معالجة الآن'
-                : 'Process Pending Jobs'}
+            {isAr ? 'تحديث الحالة من قاعدة البيانات' : 'Refresh from DB'}
           </button>
         </div>
       </div>

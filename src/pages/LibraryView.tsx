@@ -890,6 +890,73 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </div>
               )}
 
+              {/* OCR vs PDF Text Layer Diffs (when OCR replaced an existing weak PDF text layer) */}
+              {detail.source.aiReportJson?.extractionMeta?.ocrVsPdfLayerDiffs &&
+                detail.source.aiReportJson.extractionMeta.ocrVsPdfLayerDiffs.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                      {isAr
+                        ? `مقارنة نص OCR بطبقة الـ PDF (${detail.source.aiReportJson.extractionMeta.ocrVsPdfLayerDiffs.length} صفحة)`
+                        : `OCR vs PDF Text Layer Comparison (${detail.source.aiReportJson.extractionMeta.ocrVsPdfLayerDiffs.length} pages)`}
+                    </h3>
+                    <div className="space-y-2">
+                      {detail.source.aiReportJson.extractionMeta.ocrVsPdfLayerDiffs.map((pageDiff) => (
+                        <div
+                          key={pageDiff.pdfPageIndex}
+                          className="p-3 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-mono-num font-semibold text-[var(--accent-gold)]">
+                              {isAr
+                                ? `صفحة الملف ${pageDiff.pdfPageIndex}`
+                                : `File Page ${pageDiff.pdfPageIndex}`}
+                            </span>
+                            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                              {isAr
+                                ? `${pageDiff.diffCount} فرق · PDF: ${pageDiff.pdfWordCount} كلمة / OCR: ${pageDiff.ocrWordCount} كلمة`
+                                : `${pageDiff.diffCount} diffs · PDF: ${pageDiff.pdfWordCount}w / OCR: ${pageDiff.ocrWordCount}w`}
+                            </span>
+                          </div>
+                          {pageDiff.differences.length === 0 ? (
+                            <p className="text-xs text-[var(--ink-muted)]">
+                              {isAr ? 'لا توجد فروق بين طبقة PDF ونسخ OCR.' : 'No differences between PDF layer and OCR.'}
+                            </p>
+                          ) : (
+                            <ul className="space-y-1 max-h-44 overflow-y-auto text-xs divide-y divide-[var(--border-subtle)]/60">
+                              {pageDiff.differences.map((d, dIdx) => (
+                                <li key={dIdx} className="pt-1 flex flex-wrap items-center gap-2">
+                                  <span className="font-mono-num text-[10px] text-[var(--ink-muted)]">
+                                    #{dIdx + 1}
+                                  </span>
+                                  {d.kind === 'changed' ? (
+                                    <>
+                                      <span className="text-[var(--status-danger)] line-through">
+                                        {d.pdfWord}
+                                      </span>
+                                      <span className="text-[var(--ink-muted)]">←</span>
+                                      <span className="text-[var(--accent-emerald)] font-medium">
+                                        {d.ocrWord}
+                                      </span>
+                                    </>
+                                  ) : d.kind === 'removed' ? (
+                                    <span className="text-[var(--status-danger)]">
+                                      {isAr ? `حُذف من PDF: ${d.pdfWord}` : `Removed from PDF: ${d.pdfWord}`}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[var(--accent-emerald)]">
+                                      {isAr ? `أُضيف في OCR: ${d.ocrWord}` : `Added in OCR: ${d.ocrWord}`}
+                                    </span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
               {/* Indexed Chunks with Printed Page Locator & Per-Chunk Quality Score */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -924,17 +991,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                 #{ch.chunkIndex + 1} · {printedLabel}
                               </span>
                               <span className="font-sans text-[11px] text-[var(--ink-muted)]">
-                                {ch.extractionMethod === 'page_image_ocr'
+                                {ch.extractionMethod === 'ocr_transcribed'
                                   ? isAr
-                                    ? '(OCR صورة)'
-                                    : '(Page Image OCR)'
-                                  : ch.extractionMethod === 'manual'
+                                    ? '(ocr_transcribed · نسخ OCR حرفي)'
+                                    : '(ocr_transcribed · Literal OCR)'
+                                  : ch.extractionMethod === 'page_image_ocr'
                                     ? isAr
-                                      ? '(إدخال يدوي)'
-                                      : '(Manual)'
-                                    : isAr
-                                      ? '(طبقة نص)'
-                                      : '(Text Layer)'}
+                                      ? '(OCR صورة)'
+                                      : '(Page Image OCR)'
+                                    : ch.extractionMethod === 'manual'
+                                      ? isAr
+                                        ? '(إدخال يدوي)'
+                                        : '(Manual)'
+                                      : isAr
+                                        ? '(طبقة نص)'
+                                        : '(Text Layer)'}
                               </span>
                             </div>
                             <div className="flex flex-wrap items-center gap-2">

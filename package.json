@@ -14,8 +14,11 @@
     "db:setup": "tsx scripts/db-setup.ts",
     "db:verify": "tsx scripts/db-verify.ts",
     "db:health": "tsx scripts/db-health.ts",
+    "worker": "tsx worker.ts",
     "verify:m1": "tsx scripts/verify-milestone1.ts",
-    "verify:m3": "tsx scripts/verify-milestone3.ts"
+    "verify:m3": "tsx scripts/verify-milestone3.ts",
+    "verify:metering": "tsx scripts/verify-metering.ts",
+    "verify:pdf": "tsx scripts/verify-pdf-arabic.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

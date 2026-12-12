@@ -138,6 +138,16 @@ export const UsageAndAuditView: React.FC<UsageAndAuditViewProps> = ({ locale }) 
               {isAr ? 'التكلفة المرجعية الشهرية (للمقارنة):' : 'Ref. Paid Cost:'} $
               {data.windowUtc.monthlyReferencePaidCostUsd.toFixed(6)}
             </span>
+            {data.windowUtc.uncertainHoldCount > 0 && (
+              <>
+                <span>·</span>
+                <span className="text-[var(--status-warn)] font-semibold">
+                  {isAr
+                    ? `عمليات غير مؤكدة محتجزة ضمن الحصة: ${data.windowUtc.uncertainHoldCount}`
+                    : `Unconfirmed held ops in quota: ${data.windowUtc.uncertainHoldCount}`}
+                </span>
+              </>
+            )}
           </div>
         </div>
 

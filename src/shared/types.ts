@@ -197,7 +197,25 @@ export type ChunkQualityFlag =
   | 'too_short'
   | 'toc_like_content';
 
-export type ChunkExtractionMethod = 'text_layer' | 'page_image_ocr' | 'manual';
+export type ChunkExtractionMethod =
+  | 'text_layer'
+  | 'ocr_transcribed'
+  | 'page_image_ocr'
+  | 'manual';
+
+export interface OcrWordDiffItem {
+  kind: 'changed' | 'added' | 'removed';
+  pdfWord: string | null;
+  ocrWord: string | null;
+}
+
+export interface OcrVsPdfLayerDiff {
+  pdfPageIndex: number;
+  pdfWordCount: number;
+  ocrWordCount: number;
+  diffCount: number;
+  differences: OcrWordDiffItem[];
+}
 
 export interface SourceExtractionMeta {
   totalExtractedPages?: number;
@@ -205,6 +223,7 @@ export interface SourceExtractionMeta {
   contentPagesCount?: number;
   ocrPagesCount?: number;
   tocPageIndexes?: number[];
+  ocrVsPdfLayerDiffs?: OcrVsPdfLayerDiff[];
 }
 
 export interface SourceReviewGate {

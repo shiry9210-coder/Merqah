@@ -48,10 +48,12 @@ export function sha256Buffer(buf: Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+export const LOCAL_TOKEN_SAFETY_FACTOR = 1.35;
+
 export function estimateTokenCount(text: string): number {
   if (!text) return 0;
-  // Arabic tokens average ~2.6-3.2 chars/token in modern Gemini tokenizers; conservative estimate
-  return Math.max(1, Math.ceil(text.length / 2.8));
+  // Base Arabic estimate (~2.8 chars/token) multiplied by 1.35x safety factor so local fallback never under-bills.
+  return Math.max(1, Math.ceil((text.length / 2.8) * LOCAL_TOKEN_SAFETY_FACTOR));
 }
 
 export function formatTimestampMs(ms: number): string {

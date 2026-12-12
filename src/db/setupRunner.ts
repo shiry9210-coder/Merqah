@@ -155,7 +155,59 @@ export const CHUNK_QUALITY_SCHEMA_SQL = `
 ALTER TABLE source_chunks
   ADD COLUMN IF NOT EXISTS quality_score SMALLINT NULL CHECK (quality_score BETWEEN 0 AND 100),
   ADD COLUMN IF NOT EXISTS quality_flags JSONB NOT NULL DEFAULT '[]'::jsonb,
-  ADD COLUMN IF NOT EXISTS extraction_method TEXT NOT NULL DEFAULT 'text_layer' CHECK (extraction_method IN ('text_layer','page_image_ocr','manual'));
+  ADD COLUMN IF NOT EXISTS extraction_method TEXT NOT NULL DEFAULT 'text_layer';
+
+DO $$
+DECLARE
+  v_con RECORD;
+BEGIN
+  FOR v_con IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.source_chunks'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%extraction_method%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.source_chunks DROP CONSTRAINT IF EXISTS %I', v_con.conname);
+  END LOOP;
+  ALTER TABLE public.source_chunks
+    ADD CONSTRAINT source_chunks_extraction_method_check
+    CHECK (extraction_method IN ('text_layer','ocr_transcribed','page_image_ocr','manual'));
+END $$;
+`;
+
+export const PLATFORM_RPM_FN_UPGRADE_SQL = `
+CREATE TABLE IF NOT EXISTS public.platform_ai_rate_window (
+  id            BIGSERIAL PRIMARY KEY,
+  dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  model_id      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_ai_rate_window_dispatched_at
+  ON public.platform_ai_rate_window (dispatched_at DESC);
+
+GRANT SELECT, INSERT, DELETE ON TABLE public.platform_ai_rate_window TO mirqah_metering, mirqah_app;
+GRANT USAGE, SELECT ON SEQUENCE public.platform_ai_rate_window_id_seq TO mirqah_metering, mirqah_app;
+
+CREATE OR REPLACE FUNCTION count_platform_ai_attempts_last_minute(p_now TIMESTAMPTZ DEFAULT now())
+RETURNS TABLE (
+  attempt_count BIGINT,
+  oldest_dispatched_at TIMESTAMPTZ
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT
+    COUNT(*)::bigint AS attempt_count,
+    MIN(dispatched_at) AS oldest_dispatched_at
+  FROM public.platform_ai_rate_window
+  WHERE dispatched_at >= (p_now - interval '60 seconds');
+$$;
+
+REVOKE ALL ON FUNCTION count_platform_ai_attempts_last_minute(TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION count_platform_ai_attempts_last_minute(TIMESTAMPTZ) TO mirqah_metering;
+GRANT EXECUTE ON FUNCTION count_platform_ai_attempts_last_minute(TIMESTAMPTZ) TO mirqah_app;
 `;
 
 export const DELETE_SOURCE_FN_UPGRADE_SQL = `
@@ -271,6 +323,7 @@ export async function ensureAuthLookupFunction(): Promise<void> {
     await client.query('SET LOCAL ROLE mirqah_migrator');
     await client.query(readSqlFile('04_auth_lookup_fn.sql'));
     await client.query(CHUNK_QUALITY_SCHEMA_SQL);
+    await client.query(PLATFORM_RPM_FN_UPGRADE_SQL);
     await client.query(DELETE_SOURCE_FN_UPGRADE_SQL);
     await client.query('COMMIT');
   } catch (err) {

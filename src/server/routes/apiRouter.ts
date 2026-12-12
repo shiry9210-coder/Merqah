@@ -12,8 +12,12 @@ import {
 import { activeStore as mirqahStore } from '../store/store.js';
 import { objectStorage } from '../storage/objectStoragePort.js';
 import { chunkSegments, sha256Buffer, validateSafeExternalUrl } from '../utils/arabic.js';
-import { processNextAvailableJobs, triggerWorkerSoon } from '../worker/ingestionWorker.js';
-import { AiGatewayError, embedTextThroughGateway, executeViaAiGateway } from '../ai/aiGateway.js';
+import {
+  AI_OPERATION_TIMEOUT_MS,
+  AiGatewayError,
+  embedTextThroughGateway,
+  executeViaAiGateway,
+} from '../ai/aiGateway.js';
 import { GEMINI_MODELS, getGeminiApiKey, getGeminiClient } from '../ai/geminiClient.js';
 import { checkDatabaseHealth } from '../../db/connection.js';
 import type { SourceType } from '../../shared/types.js';
@@ -23,6 +27,7 @@ import {
   extractPrintedPageNumber,
   normalizeArabicPresentationForms,
   scoreArabicTextQuality,
+  STRICT_LITERAL_OCR_PROMPT,
 } from '../../shared/arabicPdfCleanup.js';
 
 const router = express.Router();
@@ -479,8 +484,8 @@ router.post('/library/sources/ocr-page', requireAuth, async (req: AuthenticatedR
       modelId: GEMINI_MODELS.FAST_LITE,
       estimatedInputTokens: 1200,
       estimatedOutputTokens: 1400,
-      timeoutMs: 45_000,
-      execute: async () => {
+      timeoutMs: AI_OPERATION_TIMEOUT_MS.ocr,
+      execute: async (signal) => {
         const ai = getGeminiClient();
         const response = await ai.models.generateContent({
           model: GEMINI_MODELS.FAST_LITE,
@@ -493,9 +498,12 @@ router.post('/library/sources/ocr-page', requireAuth, async (req: AuthenticatedR
                 },
               },
               {
-                text: 'أنت محرك تعرف ضوئي (OCR) عربي دقيق للكتب والأبحاث العلمية. استخرج النص الظاهر في صورة هذه الصفحة بحرفية وأمانة تامة باللغة العربية السليمة دون فصل «ال» عن الكلمات، ودون لصق الكلمات أو تكرار حروف، ودون اختصار أو إضافة أو تلخيص. حافظ على الفقرات والعناوين كما هي، وإذا ظهر رقم الصفحة المطبوع في أعلى أو أسفل الصفحة اكتبه في سطر مستقل في آخر النص كما هو مطبوع، وإلا فلا تخترع رقم صفحة.',
+                text: STRICT_LITERAL_OCR_PROMPT,
               },
             ],
+          },
+          config: {
+            abortSignal: signal,
           },
         });
         return {
@@ -615,27 +623,31 @@ router.post(
           tagNames,
         });
 
-        mirqahStore.setPendingJobPayload(src.id, {
-          fileBuffer: file.buffer,
+        // Persist file payload inside stage_cursor_json so the standalone worker.ts process
+        // can claim and extract/OCR/transcribe it asynchronously outside HTTP requests.
+        // The payload is cleared automatically once the worker advances past the 'extract' checkpoint.
+        const maxInlineCursorBytes = 4 * 1024 * 1024;
+        if (file.buffer.length > maxInlineCursorBytes) {
+          throw Object.assign(
+            new Error(
+              `حجم الملف الثنائي (${(file.buffer.length / (1024 * 1024)).toFixed(1)} MB) يتجاوز الحد الأقصى للتمرير المباشر (4 MB) للصور/الصوتيات. يرجى ضغط الملف أو استخراج نص PDF في المتصفح.`
+            ),
+            { statusCode: 413 }
+          );
+        }
+
+        const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, batch?.id ?? null, 'extract', {
+          pendingFileBase64: file.buffer.toString('base64'),
           filename: originalName,
           mimeType: file.mimetype,
         });
-        const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, batch?.id ?? null);
         createdSources.push({ source: src, job });
       }
 
-      if (createdSources.length > 0) {
-        if (process.env.VERCEL === '1') {
-          // Serverless runtimes freeze immediately after response; process while file buffers are in memory
-          await processNextAvailableJobs(createdSources.length).catch((err) => {
-            console.error('Vercel inline ingestion warning:', err instanceof Error ? err.message : err);
-          });
-        } else {
-          triggerWorkerSoon();
-        }
-      }
-
+      // Queue-only HTTP contract: return immediately with status "queued";
+      // long OCR / transcription / analysis runs exclusively in standalone worker.ts.
       res.status(201).json({
+        status: 'queued',
         createdCount: createdSources.length,
         created: createdSources,
         skippedDuplicates,
@@ -721,11 +733,8 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
     }
 
     const job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
-    if (process.env.VERCEL !== '1') {
-      triggerWorkerSoon();
-    }
 
-    res.status(201).json({ source: src, job });
+    res.status(201).json({ status: 'queued', source: src, job });
   } catch (err) {
     handleError(err, res);
   }
@@ -734,7 +743,7 @@ router.post('/library/sources/manual', requireAuth, async (req: AuthenticatedReq
 const extractedSegmentSchema = z.object({
   text: z.string().min(1),
   pageKind: z.enum(['content', 'toc']).optional(),
-  extractionMethod: z.enum(['text_layer', 'page_image_ocr', 'manual']).optional(),
+  extractionMethod: z.enum(['text_layer', 'ocr_transcribed', 'page_image_ocr', 'manual']).optional(),
   volumeNumber: z.number().int().positive().nullable().optional(),
   volumeLabel: z.string().max(80).nullable().optional(),
   partTitle: z.string().max(200).nullable().optional(),
@@ -752,6 +761,20 @@ const extractedTocSchema = z.object({
   pdfPageIndex: z.number().int().positive().nullable().optional(),
 });
 
+const ocrWordDiffItemSchema = z.object({
+  kind: z.enum(['changed', 'added', 'removed']),
+  pdfWord: z.string().nullable(),
+  ocrWord: z.string().nullable(),
+});
+
+const ocrVsPdfLayerDiffSchema = z.object({
+  pdfPageIndex: z.number().int().positive(),
+  pdfWordCount: z.number().int().nonnegative(),
+  ocrWordCount: z.number().int().nonnegative(),
+  diffCount: z.number().int().nonnegative(),
+  differences: z.array(ocrWordDiffItemSchema).max(200),
+});
+
 const extractionMetaSchema = z
   .object({
     totalExtractedPages: z.number().int().nonnegative().optional(),
@@ -759,6 +782,7 @@ const extractionMetaSchema = z
     contentPagesCount: z.number().int().nonnegative().optional(),
     ocrPagesCount: z.number().int().nonnegative().optional(),
     tocPageIndexes: z.array(z.number().int().positive()).max(500).optional(),
+    ocrVsPdfLayerDiffs: z.array(ocrVsPdfLayerDiffSchema).max(200).optional(),
   })
   .optional();
 
@@ -844,8 +868,15 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
       totalExtractedPages: body.extractionMeta?.totalExtractedPages ?? body.totalPages ?? body.segments.length,
       tocPagesCount: Math.max(body.extractionMeta?.tocPagesCount ?? 0, serverDetectedTocPages),
       contentPagesCount: body.extractionMeta?.contentPagesCount ?? contentSegments.length,
-      ocrPagesCount: body.extractionMeta?.ocrPagesCount ?? contentSegments.filter((s) => s.extractionMethod === 'page_image_ocr').length,
+      ocrPagesCount:
+        body.extractionMeta?.ocrPagesCount ??
+        contentSegments.filter(
+          (s) => s.extractionMethod === 'ocr_transcribed' || s.extractionMethod === 'page_image_ocr'
+        ).length,
       tocPageIndexes: body.extractionMeta?.tocPageIndexes ?? [],
+      ...(body.extractionMeta?.ocrVsPdfLayerDiffs?.length
+        ? { ocrVsPdfLayerDiffs: body.extractionMeta.ocrVsPdfLayerDiffs }
+        : {}),
     };
 
     await mirqahStore.updateSource(
@@ -889,11 +920,6 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
     let job = null;
     if (body.finalize) {
       job = await mirqahStore.enqueueIngestionJob(ownerId, src.id, null);
-      // Chunks are already persisted in Postgres — return immediately so Vercel never times out during upload;
-      // the client triggers /api/jobs/run right after upload completes.
-      if (process.env.VERCEL !== '1') {
-        triggerWorkerSoon();
-      }
     }
 
     const reviewGate = evaluateSourceReviewGate({
@@ -903,6 +929,7 @@ router.post('/library/sources/import-extracted', requireAuth, async (req: Authen
     });
 
     res.status(201).json({
+      status: body.finalize ? 'queued' : 'draft',
       duplicate: false,
       source: src,
       chunksCreated: drafts.length,
@@ -949,12 +976,10 @@ router.post('/library/sources/:id/append-segments', requireAuth, async (req: Aut
     let job = null;
     if (body.finalize) {
       job = await mirqahStore.enqueueIngestionJob(ownerId, sourceId, null);
-      if (process.env.VERCEL !== '1') {
-        triggerWorkerSoon();
-      }
     }
 
     res.status(200).json({
+      status: body.finalize ? 'queued' : 'draft',
       chunksAppended: drafts.length,
       totalChunks: existingChunks.length + drafts.length,
       job,
@@ -1071,11 +1096,18 @@ router.get('/jobs', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 });
 
-router.post('/jobs/run', requireAuth, async (_req: AuthenticatedRequest, res) => {
+router.post('/jobs/run', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const maxJobs = process.env.VERCEL === '1' ? 1 : 3;
-    const processed = await processNextAvailableJobs(maxJobs);
-    res.json({ processed });
+    // Long-running ingestion (OCR, transcription, embeddings, scholarly analysis) runs strictly
+    // outside HTTP requests inside the standalone worker process (`npm run worker`).
+    const jobs = await mirqahStore.listIngestionJobs(req.verifiedUserId!);
+    const queuedCount = jobs.filter((j) => j.status === 'queued').length;
+    res.status(202).json({
+      mode: 'external_worker',
+      processed: 0,
+      queuedCount,
+      message: 'المهام مجدولة في قاعدة البيانات؛ يتولى العامل المستقل (npm run worker) سحبها ومعالجتها خارج طلبات HTTP.',
+    });
   } catch (err) {
     handleError(err, res);
   }
@@ -1089,16 +1121,7 @@ router.post('/jobs/:id/:action', requireAuth, async (req: AuthenticatedRequest, 
       return;
     }
     const job = await mirqahStore.controlIngestionJob(req.verifiedUserId!, String(req.params.id), action);
-    if (action === 'resume' || action === 'retry') {
-      if (process.env.VERCEL === '1') {
-        await processNextAvailableJobs(1).catch((err) => {
-          console.error('Vercel inline job action warning:', err instanceof Error ? err.message : err);
-        });
-      } else {
-        triggerWorkerSoon();
-      }
-    }
-    res.json({ job });
+    res.json({ status: job.status, job });
   } catch (err) {
     handleError(err, res);
   }
@@ -1339,9 +1362,6 @@ router.post('/usage/reconcile', requireAuth, async (req: AuthenticatedRequest, r
       reconciliationNote: body.reconciliationNote,
       resumeOperation: body.resumeOperation,
     });
-    if (body.resumeOperation) {
-      triggerWorkerSoon();
-    }
     res.json(result);
   } catch (err) {
     handleError(err, res);

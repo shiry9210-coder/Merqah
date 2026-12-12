@@ -2074,7 +2074,9 @@ export class MirqahStore {
   public enqueueIngestionJob(
     ownerId: string,
     sourceId: string,
-    batchId: string | null = null
+    batchId: string | null = null,
+    initialStage: IngestionStage = 'extract',
+    initialCursorJson: Record<string, unknown> = {}
   ): IngestionJob {
     // Mirrors uq_jobs_one_active_per_source (including paused_privacy!)
     const active = this.state.ingestionJobs.find(
@@ -2091,9 +2093,9 @@ export class MirqahStore {
       batchId,
       sourceId,
       status: 'queued',
-      currentStage: 'extract',
+      currentStage: initialStage,
       progressPct: 0,
-      stageCursorJson: {},
+      stageCursorJson: initialCursorJson,
       claimedByWorkerId: null,
       leaseToken: null,
       leaseExpiresAt: null,
@@ -2159,6 +2161,31 @@ export class MirqahStore {
     job.updatedAt = ts;
     this.schedulePersist();
     return { ...job };
+  }
+
+  public renewIngestionJobLease(
+    ownerId: string,
+    jobId: string,
+    leaseToken: string,
+    leaseSeconds = 180
+  ): boolean {
+    const now = Date.now();
+    const job = this.state.ingestionJobs.find(
+      (j) =>
+        j.ownerId === ownerId &&
+        j.id === jobId &&
+        j.leaseToken === leaseToken &&
+        j.status === 'running' &&
+        j.leaseExpiresAt !== null &&
+        new Date(j.leaseExpiresAt).getTime() > now
+    );
+    if (!job) return false;
+    const ts = nowIso();
+    job.leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString();
+    job.lastHeartbeatAt = ts;
+    job.updatedAt = ts;
+    this.schedulePersist();
+    return true;
   }
 
   public advanceIngestionCheckpoint(
@@ -2350,6 +2377,49 @@ export class MirqahStore {
 
     for (const res of this.state.aiQuotaReservations) {
       if (res.ownerId !== ownerId) continue;
+      if (res.status === 'reserved' && res.expiresAt && new Date(res.expiresAt).getTime() <= nowMs) {
+        res.status = 'uncertain_hold';
+        res.expiresAt = null;
+        const op = this.state.aiOperations.find((o) => o.ownerId === ownerId && o.id === res.operationId);
+        const att = this.state.aiOperationAttempts.find((a) => a.ownerId === ownerId && a.id === res.attemptId);
+        if (op) op.status = 'needs_reconciliation';
+        if (att) {
+          att.status = 'timeout_unknown_outcome';
+          att.errorCode = att.errorCode ?? 'SERVER_TERMINATED_BEFORE_SETTLEMENT';
+          att.completedAt = att.completedAt ?? nowIso();
+        }
+        const hasLog = this.state.aiUsageLogs.some(
+          (l) => l.ownerId === ownerId && l.attemptId === res.attemptId
+        );
+        if (!hasLog && op && att) {
+          this.appendAiUsageLog({
+            ownerId,
+            operationId: op.id,
+            attemptId: att.id,
+            provider: att.provider,
+            modelId: att.modelId,
+            modelVersion: 'default',
+            operationType: op.operationType,
+            keySource: 'platform',
+            usageCertainty: 'unknown_timeout',
+            inputTokensTotal: null,
+            outputTokensTotal: null,
+            unconfirmedReservedTokens: res.reservedTokens,
+            inputTextTokens: null,
+            inputAudioTokens: null,
+            inputImageTokens: null,
+            inputVideoTokens: null,
+            cachedInputTokens: null,
+            outputCandidatesTokens: null,
+            thinkingTokens: null,
+            serviceTierAtCall: att.serviceTier,
+            estimatedCostUsd: null,
+            referencePaidCostUsd: null,
+            status: 'timeout_unknown_outcome',
+          });
+        }
+      }
+
       const isLiveReserved =
         res.status === 'reserved' && res.expiresAt && new Date(res.expiresAt).getTime() > nowMs;
       const isHeldOrReconciledConsumed =
@@ -2386,6 +2456,49 @@ export class MirqahStore {
       activeReservedTokens,
       uncertainHoldCount,
     };
+  }
+
+  public countRecentAiAttemptsLastMinute(
+    ownerId: string,
+    now = new Date()
+  ): { count: number; retryAfterSeconds: number } {
+    const cutoffMs = now.getTime() - 60_000;
+    let count = 0;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const att of this.state.aiOperationAttempts) {
+      if (att.ownerId !== ownerId) continue;
+      if (att.status === 'quota_blocked' || att.status === 'failed_pre_call') continue;
+      const ts = new Date(att.dispatchedAt).getTime();
+      if (ts >= cutoffMs) {
+        count += 1;
+        if (ts < oldestMs) oldestMs = ts;
+      }
+    }
+    const retryAfterSeconds = Number.isFinite(oldestMs)
+      ? Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - now.getTime()) / 1000)))
+      : 60;
+    return { count, retryAfterSeconds };
+  }
+
+  public countPlatformAiAttemptsLastMinute(
+    _ownerId: string,
+    now = new Date()
+  ): { count: number; retryAfterSeconds: number } {
+    const cutoffMs = now.getTime() - 60_000;
+    let count = 0;
+    let oldestMs = Number.POSITIVE_INFINITY;
+    for (const att of this.state.aiOperationAttempts) {
+      if (att.status === 'quota_blocked' || att.status === 'failed_pre_call') continue;
+      const ts = new Date(att.dispatchedAt).getTime();
+      if (ts >= cutoffMs) {
+        count += 1;
+        if (ts < oldestMs) oldestMs = ts;
+      }
+    }
+    const retryAfterSeconds = Number.isFinite(oldestMs)
+      ? Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - now.getTime()) / 1000)))
+      : 60;
+    return { count, retryAfterSeconds };
   }
 
   public getOrCreateAiOperation(

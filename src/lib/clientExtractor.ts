@@ -4,6 +4,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { apiRequest } from './api';
 import {
   classifyPageKind,
+  compareOcrWithPdfTextLayer,
   extractPrintedPageNumber,
   reconstructArabicPdfPage,
   scoreArabicTextQuality,
@@ -11,6 +12,7 @@ import {
 } from '../shared/arabicPdfCleanup';
 import type {
   ChunkExtractionMethod,
+  OcrVsPdfLayerDiff,
   SourceExtractionMeta,
   SourceType,
 } from '../shared/types';
@@ -260,6 +262,7 @@ export async function extractFileInBrowser(
       const segments: ExtractedPageSegment[] = [];
       const toc: ExtractedTocEntry[] = [];
       const tocPageIndexes: number[] = [];
+      const ocrVsPdfLayerDiffs: OcrVsPdfLayerDiff[] = [];
       let ocrPagesCount = 0;
       let ocrDisabledReason: string | null = null;
       const allowOcr = options.allowOcrFallback !== false;
@@ -351,8 +354,19 @@ export async function extractFileInBrowser(
 
                 const ocrQuality = scoreArabicTextQuality(ocrText, file.name);
                 if (ocrQuality.score >= textQuality.score || pageText.trim().length < 40) {
+                  const rawPdfLayerText = pageText.trim();
+                  if (rawPdfLayerText.length > 0) {
+                    const differences = compareOcrWithPdfTextLayer(rawPdfLayerText, ocrText);
+                    ocrVsPdfLayerDiffs.push({
+                      pdfPageIndex: p,
+                      pdfWordCount: rawPdfLayerText.split(/\s+/).filter(Boolean).length,
+                      ocrWordCount: ocrText.split(/\s+/).filter(Boolean).length,
+                      diffCount: differences.length,
+                      differences,
+                    });
+                  }
                   pageText = ocrText;
-                  extractionMethod = 'page_image_ocr';
+                  extractionMethod = 'ocr_transcribed';
                   ocrPagesCount += 1;
                 }
               }
@@ -416,6 +430,7 @@ export async function extractFileInBrowser(
           contentPagesCount: segments.length,
           ocrPagesCount,
           tocPageIndexes,
+          ...(ocrVsPdfLayerDiffs.length > 0 ? { ocrVsPdfLayerDiffs } : {}),
         },
       };
     } catch {

@@ -1,20 +1,49 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { Type } from '@google/genai';
 import type { AiAnalysisReport, RelationType, StanceType } from '../../shared/types.js';
 import {
   classifyPageKind,
+  compareOcrWithPdfTextLayer,
   evaluateSourceReviewGate,
   extractPrintedPageNumber,
   isTocLikeChunkText,
+  STRICT_LITERAL_OCR_PROMPT,
+  type OcrVsPdfLayerDiff,
 } from '../../shared/arabicPdfCleanup.js';
 import { activeStore as mirqahStore } from '../store/store.js';
 import { extractDocumentContent } from '../extraction/extractor.js';
 import { chunkSegments, estimateTokenCount, type PageSegment } from '../utils/arabic.js';
-import { AiGatewayError, embedTextThroughGateway, executeViaAiGateway } from '../ai/aiGateway.js';
+import {
+  AI_OPERATION_TIMEOUT_MS,
+  AiGatewayError,
+  embedTextThroughGateway,
+  executeViaAiGateway,
+} from '../ai/aiGateway.js';
 import { GEMINI_MODELS, getGeminiApiKey, getGeminiClient } from '../ai/geminiClient.js';
 
-const WORKER_ID = `mirqah-worker-${process.pid}`;
+const DEFAULT_WORKER_ID = `mirqah-worker-${process.pid}`;
 let isRunningLoop = false;
 let pendingRetrigger = false;
+
+export interface ClaimAndProcessOptions {
+  workerId?: string;
+  leaseSeconds?: number;
+  maxEmbedsPerJob?: number;
+  onLog?: (message: string) => void;
+}
+
+export interface ClaimedJobSummary {
+  jobId: string;
+  ownerId: string;
+  sourceId: string;
+  startStage: string;
+  finalStatus: string;
+  durationMs: number;
+}
 
 export function triggerWorkerSoon(): void {
   if (isRunningLoop) {
@@ -26,35 +55,105 @@ export function triggerWorkerSoon(): void {
   });
 }
 
-export async function processNextAvailableJobs(maxJobs = 5): Promise<number> {
+/**
+ * Claims at most one ready/stale-recovered job using SQL `claim_next_ingestion_job`
+ * and executes its full checkpointed pipeline with periodic lease heartbeat renewal.
+ * Designed for the standalone continuous worker process (`worker.ts`).
+ */
+export async function claimAndProcessOneJob(
+  options: ClaimAndProcessOptions = {}
+): Promise<ClaimedJobSummary | null> {
+  const workerId = options.workerId ?? DEFAULT_WORKER_ID;
+  const leaseSeconds = options.leaseSeconds ?? 240;
+  const job = await mirqahStore.claimNextIngestionJob(workerId, leaseSeconds);
+  if (!job || !job.leaseToken) return null;
+
+  const startedAt = Date.now();
+  options.onLog?.(
+    `[worker:${workerId}] claimed job=${job.id} source=${job.sourceId} stage=${job.currentStage} (recovery=${job.recoveryCount})`
+  );
+
+  const finalStatus = await runJobPipeline(
+    job.ownerId,
+    job.id,
+    job.sourceId,
+    job.leaseToken,
+    job.currentStage,
+    job.stageCursorJson ?? {},
+    {
+      leaseSeconds,
+      maxEmbedsPerJob: options.maxEmbedsPerJob ?? 200,
+      onLog: options.onLog,
+      workerId,
+    }
+  );
+
+  const durationMs = Date.now() - startedAt;
+  options.onLog?.(
+    `[worker:${workerId}] finished job=${job.id} source=${job.sourceId} status=${finalStatus} durationMs=${durationMs}`
+  );
+  return {
+    jobId: job.id,
+    ownerId: job.ownerId,
+    sourceId: job.sourceId,
+    startStage: job.currentStage,
+    finalStatus,
+    durationMs,
+  };
+}
+
+export async function processNextAvailableJobs(
+  maxJobs = 5,
+  options: ClaimAndProcessOptions = {}
+): Promise<number> {
   if (isRunningLoop) {
     pendingRetrigger = true;
     return 0;
   }
   isRunningLoop = true;
   let processed = 0;
-  const leaseSeconds = process.env.VERCEL === '1' ? 65 : 180;
   try {
     for (let i = 0; i < maxJobs; i++) {
-      const job = await mirqahStore.claimNextIngestionJob(WORKER_ID, leaseSeconds);
-      if (!job || !job.leaseToken) break;
+      const summary = await claimAndProcessOneJob(options);
+      if (!summary) break;
       processed += 1;
-      try {
-        await runJobPipeline(job.ownerId, job.id, job.sourceId, job.leaseToken, job.currentStage);
-      } catch (err) {
-        console.error('Mirqah worker job pipeline error:', err instanceof Error ? err.message : err);
-      }
     }
   } finally {
     isRunningLoop = false;
     if (pendingRetrigger) {
       pendingRetrigger = false;
       setImmediate(() => {
-        void processNextAvailableJobs(maxJobs);
+        void processNextAvailableJobs(maxJobs, options);
       });
     }
   }
   return processed;
+}
+
+function resolvePayloadFromCursorOrMemory(
+  sourceId: string,
+  stageCursorJson: Record<string, unknown>
+): { fileBuffer?: Buffer; rawText?: string; filename?: string; mimeType?: string } | undefined {
+  const mem = mirqahStore.getPendingJobPayload(sourceId);
+  if (mem?.fileBuffer || mem?.rawText) return mem;
+
+  const base64 =
+    typeof stageCursorJson.pendingFileBase64 === 'string' && stageCursorJson.pendingFileBase64.length > 0
+      ? stageCursorJson.pendingFileBase64
+      : null;
+  const rawText =
+    typeof stageCursorJson.pendingRawText === 'string' && stageCursorJson.pendingRawText.length > 0
+      ? stageCursorJson.pendingRawText
+      : undefined;
+
+  if (!base64 && !rawText) return undefined;
+
+  return {
+    fileBuffer: base64 ? Buffer.from(base64, 'base64') : undefined,
+    rawText,
+    filename: typeof stageCursorJson.filename === 'string' ? stageCursorJson.filename : undefined,
+    mimeType: typeof stageCursorJson.mimeType === 'string' ? stageCursorJson.mimeType : undefined,
+  };
 }
 
 async function runJobPipeline(
@@ -62,17 +161,40 @@ async function runJobPipeline(
   jobId: string,
   sourceId: string,
   leaseToken: string,
-  startStage: string
-): Promise<void> {
+  startStage: string,
+  stageCursorJson: Record<string, unknown>,
+  opts: {
+    leaseSeconds: number;
+    maxEmbedsPerJob: number;
+    onLog?: (message: string) => void;
+    workerId: string;
+  }
+): Promise<string> {
   const source = await mirqahStore.getSourceById(ownerId, sourceId);
   if (!source) {
     await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'failed', 'المصدر غير موجود');
-    return;
+    return 'failed';
   }
 
   const isLocalOnly = source.privacyMode === 'local_only_no_ai';
   const providerSettings = await mirqahStore.getUserAiProviderSettings(ownerId);
   const canUseCloudAi = !isLocalOnly && providerSettings.allowCloudAi && Boolean(getGeminiApiKey());
+
+  // Periodic lease heartbeat renewal so operations > 60s (extract 90s, transcribe 180s, large books)
+  // never lose their worker lease while actively running.
+  const heartbeatIntervalMs = Math.max(15_000, Math.floor((opts.leaseSeconds * 1000) / 3));
+  const heartbeatTimer = setInterval(() => {
+    void mirqahStore
+      .renewIngestionJobLease(ownerId, jobId, leaseToken, opts.leaseSeconds)
+      .catch((err) => {
+        opts.onLog?.(
+          `[worker:${opts.workerId}] lease renewal warning job=${jobId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      });
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
 
   try {
     let stage = startStage;
@@ -83,7 +205,7 @@ async function runJobPipeline(
       const existingChunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
 
       if (existingChunks.length === 0) {
-        const payload = mirqahStore.getPendingJobPayload(sourceId);
+        const payload = resolvePayloadFromCursorOrMemory(sourceId, stageCursorJson);
         if (!payload?.fileBuffer && !payload?.rawText) {
           await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'failed' }, 'system_worker');
           await mirqahStore.finalizeIngestionTurn(
@@ -93,7 +215,7 @@ async function runJobPipeline(
             'failed',
             'انقطعت بيانات الرفع المؤقتة قبل استخراج النص. يرجى حذف هذا المصدر من المكتبة وإعادة رفعه الآن ليُستخرج نصّه فورًا.'
           );
-          return;
+          return 'failed';
         }
         const extracted = await extractDocumentContent({
           buffer: payload?.fileBuffer,
@@ -120,7 +242,7 @@ async function runJobPipeline(
               'paused_privacy',
               'يتطلب هذا الملف المصور استخراجًا ضوئيًا سحابيًا (OCR)، ولكن إعداد الخصوصية يمنع إرسال النص للذكاء الاصطناعي.'
             );
-            return;
+            return 'paused_privacy';
           }
 
           const ocrText = await runGeminiOcr(
@@ -138,6 +260,10 @@ async function runJobPipeline(
             pageNumberStart: number | null;
             pdfPageIndex: number | null;
           }> = [];
+          const pdfLayerByPage = new Map(
+            (extracted.preOcrPageTexts ?? []).map((p) => [p.pdfPageIndex, p.text])
+          );
+          const ocrVsPdfLayerDiffs: OcrVsPdfLayerDiff[] = [];
           let ocrTocCount = 0;
 
           ocrPages.forEach((pText, idx) => {
@@ -152,23 +278,37 @@ async function runJobPipeline(
             ocrSegments.push({
               text: pText,
               pageKind: 'content',
-              extractionMethod: 'page_image_ocr',
+              extractionMethod: 'ocr_transcribed',
               volumeNumber: source.volumeNumber,
               volumeLabel: source.volumeLabel,
               pageNumberStart: printedNum,
               pageNumberEnd: printedNum,
               pdfPageIndex: pdfIdx,
             });
+
+            const pdfLayerText = pdfLayerByPage.get(pdfIdx);
+            if (pdfLayerText && pdfLayerText.length > 0) {
+              const differences = compareOcrWithPdfTextLayer(pdfLayerText, pText);
+              ocrVsPdfLayerDiffs.push({
+                pdfPageIndex: pdfIdx,
+                pdfWordCount: pdfLayerText.split(/\s+/).filter(Boolean).length,
+                ocrWordCount: pText.split(/\s+/).filter(Boolean).length,
+                diffCount: differences.length,
+                differences,
+              });
+            }
           });
           segments = ocrSegments;
           if (ocrTocEntries.length > 0) {
-            extracted.toc = [...extracted.toc, ...ocrTocEntries].slice(0, 120);
+            // OCR processed the full document: replace pre-OCR TOC entries to avoid duplicating them
+            extracted.toc = ocrTocEntries.slice(0, 120);
           }
           extracted.extractionMeta = {
             totalExtractedPages: Math.max(extracted.totalPages ?? 0, ocrPages.length),
-            tocPagesCount: (extracted.extractionMeta?.tocPagesCount ?? 0) + ocrTocCount,
+            tocPagesCount: ocrTocCount,
             contentPagesCount: ocrSegments.length,
             ocrPagesCount: ocrPages.length,
+            ...(ocrVsPdfLayerDiffs.length > 0 ? { ocrVsPdfLayerDiffs } : {}),
           };
         }
 
@@ -186,7 +326,7 @@ async function runJobPipeline(
               'paused_privacy',
               'تتطلب المحاضرة الصوتية تفريغًا سحابيًا، ولكن إعداد الخصوصية يمنع الإرسال السحابي.'
             );
-            return;
+            return 'paused_privacy';
           }
 
           const transcriptSegments = await runGeminiAudioTranscription(
@@ -241,10 +381,11 @@ async function runJobPipeline(
       mirqahStore.clearPendingJobPayload(sourceId);
 
       const postChunks = await mirqahStore.listSourceChunks(ownerId, sourceId);
+      // Advancing checkpoint replaces stage_cursor_json, freeing any base64 upload buffer from PostgreSQL
       const ok = await mirqahStore.advanceIngestionCheckpoint(ownerId, jobId, leaseToken, 'embed', 35, {
         extractedChunks: postChunks.length,
       });
-      if (!ok) return;
+      if (!ok) return 'lease_lost';
       stage = 'embed';
     }
 
@@ -270,7 +411,7 @@ async function runJobPipeline(
         mode: 'local_lexical_only',
       });
       await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'completed', null);
-      return;
+      return 'completed';
     }
 
     // If Gemini API key is not configured on the server, complete lexical indexing & surface honest note
@@ -286,16 +427,14 @@ async function runJobPipeline(
         'completed',
         'تم استخراج النص وتقطيعه للفهرسة النصية؛ لم تُنفّذ مرحلة التحليل والتضمين السحابي لعدم ضبط GEMINI_API_KEY على الخادم.'
       );
-      return;
+      return 'completed';
     }
 
     // ==================== STAGE 3: EMBED (gemini-embedding-2, 768 dims) ====================
     if (stage === 'embed' || stage === 'chunk') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'embedding' }, 'system_worker');
       const missingChunks = await mirqahStore.getUnembeddedChunks(ownerId, sourceId);
-      // Cap per-turn embeddings so serverless functions (Vercel) always complete well within timeout
-      const maxEmbedsPerTurn = process.env.VERCEL === '1' ? 6 : 18;
-      const batch = missingChunks.slice(0, maxEmbedsPerTurn);
+      const batch = missingChunks.slice(0, opts.maxEmbedsPerJob);
       for (let idx = 0; idx < batch.length; idx++) {
         const ch = batch[idx];
         const vec = await embedTextThroughGateway({
@@ -311,7 +450,7 @@ async function runJobPipeline(
       const ok = await mirqahStore.advanceIngestionCheckpoint(ownerId, jobId, leaseToken, 'analyze', 65, {
         embeddedCount: batch.length,
       });
-      if (!ok) return;
+      if (!ok) return 'lease_lost';
       stage = 'analyze';
     }
 
@@ -424,18 +563,20 @@ async function runJobPipeline(
         completedAt: new Date().toISOString(),
       });
       await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'completed', null);
+      return 'completed';
     }
+    return 'completed';
   } catch (err: unknown) {
     const gwErr = err instanceof AiGatewayError ? err : null;
     if (gwErr?.code === 'QUOTA_EXCEEDED') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'queued' }, 'system_worker');
       await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'paused_quota', gwErr.message);
-      return;
+      return 'paused_quota';
     }
     if (gwErr?.code === 'PRIVACY_LOCAL_ONLY' || gwErr?.code === 'PRIVACY_CLOUD_DISABLED') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'needs_review' }, 'system_worker');
       await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'paused_privacy', gwErr.message);
-      return;
+      return 'paused_privacy';
     }
     if (gwErr?.code === 'TIMEOUT_UNKNOWN_OUTCOME' || gwErr?.code === 'NEEDS_RECONCILIATION') {
       await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'needs_review' }, 'system_worker');
@@ -446,11 +587,15 @@ async function runJobPipeline(
         'needs_reconciliation',
         gwErr.message
       );
-      return;
+      return 'needs_reconciliation';
     }
-    if (gwErr?.code === 'PROVIDER_RATE_LIMIT') {
+    if (
+      gwErr?.code === 'PROVIDER_RATE_LIMIT' ||
+      gwErr?.code === 'USER_RPM_LIMIT_EXCEEDED' ||
+      gwErr?.code === 'PLATFORM_RPM_LIMIT_EXCEEDED'
+    ) {
       await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'queued', gwErr.message, 60);
-      return;
+      return 'queued';
     }
 
     const msg = err instanceof Error ? err.message : 'خطأ غير متوقع أثناء معالجة المصدر';
@@ -460,6 +605,54 @@ async function runJobPipeline(
     await mirqahStore
       .finalizeIngestionTurn(ownerId, jobId, leaseToken, 'failed', msg)
       .catch(() => {});
+    return 'failed';
+  } finally {
+    clearInterval(heartbeatTimer);
+  }
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Rasterizes a PDF buffer into pure JPEG page images via Ghostscript (`gs -dSAFER`).
+ * This prevents Gemini from reading broken/hidden (`3 Tr`) PDF text layers when performing visual OCR.
+ * Falls back to `null` if Ghostscript is unavailable in the host environment.
+ */
+async function rasterizePdfToPageJpegs(buffer: Buffer, maxPages = 30): Promise<Buffer[] | null> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mirqah-gs-ocr-'));
+  const inPdf = path.join(tmpDir, 'input.pdf');
+  const outPattern = path.join(tmpDir, 'page-%04d.jpg');
+  try {
+    await fs.writeFile(inPdf, buffer);
+    await execFileAsync(
+      'gs',
+      [
+        '-dSAFER',
+        '-dBATCH',
+        '-dNOPAUSE',
+        '-q',
+        '-sDEVICE=jpeg',
+        '-r150',
+        '-dJPEGQ=86',
+        `-dLastPage=${maxPages}`,
+        `-sOutputFile=${outPattern}`,
+        inPdf,
+      ],
+      { timeout: 30_000 }
+    );
+    const files = (await fs.readdir(tmpDir))
+      .filter((f) => /^page-\d+\.jpg$/i.test(f))
+      .sort();
+    if (files.length === 0) return null;
+    const jpegs: Buffer[] = [];
+    for (const f of files) {
+      jpegs.push(await fs.readFile(path.join(tmpDir, f)));
+    }
+    return jpegs;
+  } catch {
+    return null;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -470,28 +663,49 @@ async function runGeminiOcr(
   buffer: Buffer,
   mimeType: string
 ): Promise<string> {
+  const pageJpegs =
+    mimeType === 'application/pdf' ? await rasterizePdfToPageJpegs(buffer, 30) : null;
+
   return executeViaAiGateway<string>({
     verifiedUserId: ownerId,
     logicalKey: `job:${jobId}:ocr:${sourceId}`,
-    operationType: 'ocr',
+    operationType: 'extract',
     modelId: GEMINI_MODELS.FAST_LITE,
     sourceId,
     jobId,
-    estimatedInputTokens: 1500,
-    estimatedOutputTokens: 1200,
-    execute: async () => {
+    estimatedInputTokens: pageJpegs ? Math.max(1500, pageJpegs.length * 700) : 1500,
+    estimatedOutputTokens: pageJpegs ? Math.max(1200, pageJpegs.length * 600) : 1200,
+    timeoutMs: AI_OPERATION_TIMEOUT_MS.extract,
+    execute: async (signal) => {
       const ai = getGeminiClient();
+      const parts: Array<{ inlineData: { mimeType: string; data: string } } | string> = [];
+      if (pageJpegs && pageJpegs.length > 0) {
+        for (const jpeg of pageJpegs) {
+          parts.push({
+            inlineData: {
+              mimeType: 'image/jpeg',
+              data: jpeg.toString('base64'),
+            },
+          });
+        }
+      } else {
+        parts.push({
+          inlineData: {
+            mimeType,
+            data: buffer.toString('base64'),
+          },
+        });
+      }
+      parts.push(
+        `${STRICT_LITERAL_OCR_PROMPT} إذا احتوى الإدخال على أكثر من صورة صفحة، انسخ كل صفحة بالترتيب وافصل بين كل صفحة والتي تليها بسطر مستقل يحتوي على --- فقط.`
+      );
+
       const response = await ai.models.generateContent({
         model: GEMINI_MODELS.FAST_LITE,
-        contents: [
-          {
-            inlineData: {
-              mimeType,
-              data: buffer.toString('base64'),
-            },
-          },
-          'استخرج النص العربي أو الإنجليزي الظاهر في هذه الصفحة المصورة بدقة وحرفية تامة دون اختصار أو إضافة من عندك، مع الحفاظ على الفقرات والعناوين وأرقام الصفحات إن ظهرت.',
-        ],
+        contents: parts,
+        config: {
+          abortSignal: signal,
+        },
       });
       return {
         result: response.text?.trim() ?? '',
@@ -517,7 +731,8 @@ async function runGeminiAudioTranscription(
     jobId,
     estimatedInputTokens: 2500,
     estimatedOutputTokens: 2000,
-    execute: async () => {
+    timeoutMs: AI_OPERATION_TIMEOUT_MS.transcribe,
+    execute: async (signal) => {
       const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: GEMINI_MODELS.TRANSCRIBE,
@@ -530,6 +745,9 @@ async function runGeminiAudioTranscription(
           },
           'فرّغ هذا التسجيل الصوتي تفريغًا علميًا دقيقًا باللغة المنطوقة نفسها، مقسمًا إلى فقرات مع وضع التوقيت التقريبي بصيغة [MM:SS] في بداية كل فقرة رئيسية.',
         ],
+        config: {
+          abortSignal: signal,
+        },
       });
       return {
         result: response.text?.trim() ?? '',
@@ -615,12 +833,14 @@ async function runGeminiScholarlyAnalysis(
     jobId,
     estimatedInputTokens: estInput,
     estimatedOutputTokens: 2048,
-    execute: async () => {
+    timeoutMs: AI_OPERATION_TIMEOUT_MS.graph_link,
+    execute: async (signal) => {
       const ai = getGeminiClient();
       const response = await ai.models.generateContent({
         model: GEMINI_MODELS.SYNTHESIS,
         contents: promptText,
         config: {
+          abortSignal: signal,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,

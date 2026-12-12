@@ -25,7 +25,28 @@ export type ChunkQualityFlag =
   | 'too_short'
   | 'toc_like_content';
 
-export type ChunkExtractionMethod = 'text_layer' | 'page_image_ocr' | 'manual';
+export type ChunkExtractionMethod =
+  | 'text_layer'
+  | 'ocr_transcribed'
+  | 'page_image_ocr'
+  | 'manual';
+
+export const STRICT_LITERAL_OCR_PROMPT =
+  'انسخ النص الظاهر في الصورة كما هو بحرفيته التامة. ممنوع تصحيح الكلمات أو إعادة كتابتها أو تعديل صياغتها أو إكمال أي نص ناقص أو التخمين من السياق. أي كلمة غير واضحة أو غير مقروءة تُكتب بين علامتي [؟]. حافظ على السطور والفقرات وأرقام الصفحات المطبوعة كما تظهر في الصورة فقط دون اختراع أرقام صفحات.';
+
+export interface OcrWordDiffItem {
+  kind: 'changed' | 'added' | 'removed';
+  pdfWord: string | null;
+  ocrWord: string | null;
+}
+
+export interface OcrVsPdfLayerDiff {
+  pdfPageIndex: number;
+  pdfWordCount: number;
+  ocrWordCount: number;
+  diffCount: number;
+  differences: OcrWordDiffItem[];
+}
 
 export const QUALITY_FLAG_LABELS: Record<'ar' | 'en', Record<ChunkQualityFlag, string>> = {
   ar: {
@@ -88,6 +109,7 @@ export interface SourceExtractionMeta {
   contentPagesCount?: number;
   ocrPagesCount?: number;
   tocPageIndexes?: number[];
+  ocrVsPdfLayerDiffs?: OcrVsPdfLayerDiff[];
 }
 
 export interface SourceReviewGate {
@@ -175,6 +197,7 @@ const COMMON_DIRECTION_WORDS = new Set([
   'كان', 'تكون', 'يكون', 'ذلك', 'تلك', 'وقد', 'فإن', 'فان', 'لأن', 'لان', 'عليه', 'عليها',
   'منه', 'منها', 'إليه', 'فيه', 'فيها', 'الكتاب', 'المسألة', 'الشريعة', 'الفقه', 'العلم',
   'الحكم', 'الدليل', 'الأصل', 'القول', 'الشيخ', 'الإمام', 'المذهب', 'المنهاج', 'الشرح',
+  'فهرس', 'الفهرس', 'الموضوعات', 'المحتويات', 'مقاصد', 'الشرائع',
 ]);
 
 const COMMON_REVERSED_WORDS = new Set(
@@ -286,29 +309,33 @@ export function reverseVisualArabicLine(line: string): string {
  * or visually reversed (< 0).
  */
 export function scoreArabicDirection(text: string): number {
-  const cleaned = stripDiacriticsSimple(normalizeArabicPresentationForms(text));
-  const words = cleaned.split(/[\s،.؟؛:()\[\]«»"'\-—/\\]+/).filter((w) => w.length >= 2 && ARABIC_CHAR_RE.test(w));
-  if (words.length === 0) return 0;
+  const normalized = normalizeArabicPresentationForms(text);
+  const rawWords = normalized
+    .split(/[\s،.؟؛:()\[\]«»"'\-—/\\]+/)
+    .filter((w) => ARABIC_CHAR_RE.test(w));
+  if (rawWords.length === 0) return 0;
 
   let normalScore = 0;
   let reversedScore = 0;
 
-  for (const w of words) {
+  for (const rawWord of rawWords) {
+    const hasTanweenFathAtEnd = /لً[اأإ]?$|لًا$/.test(rawWord);
+    const w = stripDiacriticsSimple(rawWord);
+    if (w.length < 2) continue;
+
     if (w.startsWith('ة') && w.length >= 2) reversedScore += 4;
     if (w.endsWith('ة') && w.length >= 2) normalScore += 2;
     if (w.startsWith('ى') && w.length >= 2) reversedScore += 3;
     if (w.endsWith('ى') && w.length >= 3) normalScore += 1.5;
 
-    if (w.startsWith('ال') && w.length >= 4) normalScore += 2.5;
-    if (
-      w.endsWith('لا') &&
-      w.length >= 4 &&
-      ![
-        'فعلا', 'أولا', 'مثلا', 'قليلا', 'طويلا', 'جميلا', 'سبيلا', 'دليلا',
-        'أصلا', 'فضلا', 'عقلا', 'نقلا', 'عملا', 'قولا', 'جملة', 'كاملا', 'شاملا',
-      ].includes(w)
-    ) {
-      reversedScore += 2.5;
+    if (w.startsWith('ال') && w.length >= 4) {
+      normalScore += isKnownArabicWord(w) ? 2.5 : 0.5;
+    }
+    if (w.endsWith('لا') && w.length >= 4 && !hasTanweenFathAtEnd) {
+      const rev = Array.from(w).reverse().join('');
+      if (COMMON_DIRECTION_WORDS.has(rev) || isKnownArabicWord(rev)) {
+        reversedScore += 3.5;
+      }
     }
 
     if (COMMON_DIRECTION_WORDS.has(w)) normalScore += 3;
@@ -416,19 +443,29 @@ export function reconstructArabicPdfPage(items: PositionedPdfItem[]): string {
     );
     const streamReversed = reverseVisualArabicLine(streamCandidate);
 
+    const rtlScore = scoreArabicDirection(rtlCandidate);
+    const streamScore = scoreArabicDirection(streamCandidate);
+    const originalLooksReversed = Math.max(rtlScore, streamScore) < 0;
+
     const candidates = hasPresentationForms
       ? [
-          { text: rtlCandidate, score: scoreArabicDirection(rtlCandidate) },
+          { text: rtlCandidate, score: rtlScore },
           { text: rtlReversed, score: scoreArabicDirection(rtlReversed) },
-          { text: streamCandidate, score: scoreArabicDirection(streamCandidate) },
+          { text: streamCandidate, score: streamScore },
           { text: streamReversed, score: scoreArabicDirection(streamReversed) },
         ]
-      : [
-          { text: rtlCandidate, score: scoreArabicDirection(rtlCandidate) + 0.5 },
-          { text: streamCandidate, score: scoreArabicDirection(streamCandidate) + 0.2 },
-          { text: rtlReversed, score: scoreArabicDirection(rtlReversed) },
-          { text: streamReversed, score: scoreArabicDirection(streamReversed) },
-        ];
+      : originalLooksReversed
+        ? [
+            { text: rtlCandidate, score: rtlScore + 2.5 },
+            { text: streamCandidate, score: streamScore + 2.0 },
+            { text: rtlReversed, score: scoreArabicDirection(rtlReversed) },
+            { text: streamReversed, score: scoreArabicDirection(streamReversed) },
+          ]
+        : [
+            // Never flip a logical non-Presentation-Form Arabic line whose own direction score is >= 0
+            { text: rtlCandidate, score: rtlScore + 0.5 },
+            { text: streamCandidate, score: streamScore },
+          ];
 
     candidates.sort((a, b) => b.score - a.score);
     const best = candidates[0]?.text ?? rtlCandidate;
@@ -536,6 +573,47 @@ export function classifyPageKind(
     }
   }
 
+  // Also handle column-separated OCR TOC pages (e.g. "فهرس الموضوعات" + heading lines + standalone ascending page numbers)
+  const maxPageNum = Math.max(9999, (totalPages ?? 9999) + 500);
+  const standaloneNums: number[] = [];
+  const standaloneHeadingCandidates: string[] = [];
+  for (const line of rawLines) {
+    if (/^\d{1,4}$/.test(line)) {
+      const n = Number(line);
+      if (n >= 1 && n <= maxPageNum) standaloneNums.push(n);
+    } else if (!tocHeaderRe.test(line) && line.length >= 4 && line.length <= 120 && !/[.؟!]$/.test(line)) {
+      standaloneHeadingCandidates.push(line);
+    }
+  }
+  let standaloneNonDec = 0;
+  for (let i = 1; i < standaloneNums.length; i++) {
+    const diff = standaloneNums[i] - standaloneNums[i - 1];
+    if (diff >= 0 && diff <= 120) standaloneNonDec += 1;
+  }
+  const hasColumnSeparatedToc =
+    hasTocHeader &&
+    standaloneNums.length >= 4 &&
+    standaloneHeadingCandidates.length >= 3 &&
+    standaloneNonDec / Math.max(1, standaloneNums.length - 1) >= 0.7;
+
+  if (hasColumnSeparatedToc && parsedTocEntries.length === 0) {
+    const count = Math.min(standaloneHeadingCandidates.length, standaloneNums.length);
+    for (let i = 0; i < count; i++) {
+      const cleanTitle = standaloneHeadingCandidates[i];
+      const headingLevel = /^(كتاب|الباب|القسم|المجلد|الجزء|Chapter|Part)\b/i.test(cleanTitle)
+        ? 1
+        : /^(فصل|الفصل|المبحث|المطلب|Section)\b/i.test(cleanTitle)
+          ? 2
+          : 3;
+      parsedTocEntries.push({
+        headingLevel,
+        title: cleanTitle.slice(0, 220),
+        pageNumberStart: standaloneNums[i],
+        pdfPageIndex,
+      });
+    }
+  }
+
   // Check monotonic / sequential page numbers (classic TOC signature)
   let nonDecreasingPairs = 0;
   let totalPairs = 0;
@@ -559,6 +637,10 @@ export function classifyPageKind(
     score += 0.4;
     reasons.push('toc_header');
   }
+  if (hasColumnSeparatedToc) {
+    score += 0.5;
+    reasons.push('column_separated_sequential_numbers');
+  }
   if (leaderDotLines >= 3 || flattenedDotMatches.length >= 3) {
     score += 0.55;
     reasons.push('leader_dots');
@@ -581,6 +663,7 @@ export function classifyPageKind(
   const isToc =
     leaderDotLines >= 3 ||
     flattenedDotMatches.length >= 3 ||
+    hasColumnSeparatedToc ||
     (hasTocHeader && numberedEntryLines >= 3) ||
     (isMonotonic && numberedLineRatio >= 0.4) ||
     (numberedEntryLines >= 6 && numberedLineRatio >= 0.55) ||
@@ -1007,4 +1090,69 @@ export function evaluateSourceReviewGate(input: {
     blockReasonsAr,
     blockReasonsEn,
   };
+}
+
+/**
+ * Compares a PDF's original text layer against OCR-transcribed text word-by-word (LCS diff)
+ * and returns a structured list of differences (changed, added, removed) for human review.
+ */
+export function compareOcrWithPdfTextLayer(
+  pdfLayerText: string,
+  ocrText: string,
+  maxDiffs = 80
+): OcrWordDiffItem[] {
+  const tokenize = (s: string) =>
+    normalizeArabicPresentationForms(s || '')
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter(Boolean);
+
+  const a = tokenize(pdfLayerText).slice(0, 260);
+  const b = tokenize(ocrText).slice(0, 260);
+  const m = a.length;
+  const n = b.length;
+
+  // DP LCS table
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  const rawOps: Array<{ kind: 'removed' | 'added'; word: string }> = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      rawOps.push({ kind: 'removed', word: a[i++] });
+    } else {
+      rawOps.push({ kind: 'added', word: b[j++] });
+    }
+  }
+  while (i < m) rawOps.push({ kind: 'removed', word: a[i++] });
+  while (j < n) rawOps.push({ kind: 'added', word: b[j++] });
+
+  // Pair adjacent removed+added into 'changed' entries for clean human-readable diff list
+  const diffs: OcrWordDiffItem[] = [];
+  for (let k = 0; k < rawOps.length && diffs.length < maxDiffs; k++) {
+    const cur = rawOps[k];
+    const next = rawOps[k + 1];
+    if (cur.kind === 'removed' && next?.kind === 'added') {
+      diffs.push({ kind: 'changed', pdfWord: cur.word, ocrWord: next.word });
+      k++;
+    } else if (cur.kind === 'removed') {
+      diffs.push({ kind: 'removed', pdfWord: cur.word, ocrWord: null });
+    } else {
+      diffs.push({ kind: 'added', pdfWord: null, ocrWord: cur.word });
+    }
+  }
+  return diffs;
 }

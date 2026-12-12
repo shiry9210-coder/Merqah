@@ -3,7 +3,6 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import apiRouter from './src/server/routes/apiRouter.js';
-import { processNextAvailableJobs } from './src/server/worker/ingestionWorker.js';
 import { checkDatabaseHealth, isPostgresConfigured } from './src/db/connection.js';
 import { ensureAuthLookupFunction, runDatabaseSetup } from './src/db/setupRunner.js';
 
@@ -40,14 +39,8 @@ async function startServer() {
   app.use(express.json({ limit: '4mb' }));
   app.use(express.urlencoded({ extended: true, limit: '4mb' }));
 
-  // Mount Mirqah Phase 1 API routes
+  // Mount Mirqah Phase 1 API routes (queue-only; long ingestion runs in standalone worker.ts)
   app.use('/api', apiRouter);
-
-  // Periodic lightweight background queue sweep (resumes delayed retries / recovered leases)
-  const workerInterval = setInterval(() => {
-    void processNextAvailableJobs(2);
-  }, 15_000);
-  workerInterval.unref();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

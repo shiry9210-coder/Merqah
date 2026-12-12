@@ -217,10 +217,6 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
 
         onSuccess();
         onClose();
-        // Kick off serverless worker asynchronously so upload closes immediately without timing out
-        void apiRequest('/api/jobs/run', { method: 'POST' })
-          .then(() => onSuccess())
-          .catch(() => {});
       } else {
         await apiRequest('/api/library/sources/manual', {
           method: 'POST',
@@ -246,9 +242,6 @@ export const AddSourceModal: React.FC<AddSourceModalProps> = ({
         });
         onSuccess();
         onClose();
-        void apiRequest('/api/jobs/run', { method: 'POST' })
-          .then(() => onSuccess())
-          .catch(() => {});
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر إضافة المصدر');
