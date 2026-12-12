@@ -1941,6 +1941,32 @@ export class MirqahStore {
     this.schedulePersist();
   }
 
+  public deleteTopicEdgeEvidence(
+    ownerId: string,
+    edgeId: string,
+    chunkId: string
+  ): { edgeDeleted: boolean; remainingEvidenceCount: number } {
+    const matching = this.state.topicEdgeEvidence.filter(
+      (ev) => ev.ownerId === ownerId && ev.edgeId === edgeId
+    );
+    if (!matching.some((ev) => ev.chunkId === chunkId)) {
+      throw Object.assign(new Error('الدليل غير موجود في هذه العلاقة'), { statusCode: 404 });
+    }
+    if (matching.length <= 1) {
+      this.deleteTopicEdge(ownerId, edgeId);
+      return { edgeDeleted: true, remainingEvidenceCount: 0 };
+    }
+    this.state.topicEdgeEvidence = this.state.topicEdgeEvidence.filter(
+      (ev) => !(ev.ownerId === ownerId && ev.edgeId === edgeId && ev.chunkId === chunkId)
+    );
+    this.writeAuditLog(ownerId, 'user_session', 'topic_edge', edgeId, 'update', {
+      action: 'evidence_removed',
+      chunkId,
+    });
+    this.schedulePersist();
+    return { edgeDeleted: false, remainingEvidenceCount: matching.length - 1 };
+  }
+
   public getKnowledgeGraph(ownerId: string) {
     const nodes = this.listTopics(ownerId);
     const topicMap = new Map(nodes.map((n) => [n.id, n.canonicalName]));

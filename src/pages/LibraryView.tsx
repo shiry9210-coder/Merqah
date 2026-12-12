@@ -111,6 +111,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   // Safe deletion modal state (preview_source_deletion_impact -> delete_source_with_edge_cleanup)
   const [deleteImpact, setDeleteImpact] = useState<DeletionImpactPreview | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Quick Series / Collection creation
   const [showOrgPanel, setShowOrgPanel] = useState(false);
@@ -235,15 +236,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const handlePreviewDelete = async (sourceId: string) => {
-    const res = await apiRequest<{ impact: DeletionImpactPreview }>(
-      `/api/library/sources/${sourceId}/deletion-impact`
-    );
-    setDeleteImpact(res.impact);
+    setDeleteError(null);
+    try {
+      const res = await apiRequest<{ impact: DeletionImpactPreview }>(
+        `/api/library/sources/${sourceId}/deletion-impact`
+      );
+      setDeleteImpact(res.impact);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : isAr
+            ? 'تعذر معاينة الحذف لهذا المصدر.'
+            : 'Could not preview source deletion.'
+      );
+    }
   };
 
   const handleConfirmDelete = async () => {
     if (!deleteImpact) return;
     setDeleting(true);
+    setDeleteError(null);
     try {
       await apiRequest(`/api/library/sources/${deleteImpact.sourceId}`, { method: 'DELETE' });
       if (selectedSourceId === deleteImpact.sourceId) {
@@ -257,8 +270,40 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           : 'Source deleted cleanly with orphaned edge cleanup audited.'
       );
       await onRefresh();
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : isAr
+            ? 'تعذر حذف المصدر. يرجى المحاولة مرة أخرى.'
+            : 'Could not delete source.'
+      );
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleDeleteSeries = async (seriesId: string) => {
+    setDeleteError(null);
+    try {
+      await apiRequest(`/api/series/${seriesId}`, { method: 'DELETE' });
+      if (filterSeries === seriesId) setFilterSeries('');
+      setNotice(isAr ? 'تم حذف السلسلة بنجاح.' : 'Series deleted.');
+      await onRefresh();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : isAr ? 'تعذر حذف السلسلة' : 'Delete failed');
+    }
+  };
+
+  const handleDeleteCollection = async (collectionId: string) => {
+    setDeleteError(null);
+    try {
+      await apiRequest(`/api/collections/${collectionId}`, { method: 'DELETE' });
+      if (filterCollection === collectionId) setFilterCollection('');
+      setNotice(isAr ? 'تم حذف المجلد بنجاح.' : 'Collection deleted.');
+      await onRefresh();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : isAr ? 'تعذر حذف المجلد' : 'Delete failed');
     }
   };
 
@@ -307,6 +352,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="p-3 rounded-md bg-[var(--accent-emerald-soft)] border border-[var(--accent-emerald)]/30 text-sm text-[var(--accent-emerald)] flex items-center justify-between">
           <span>{notice}</span>
           <button type="button" onClick={() => setNotice(null)} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {deleteError && !deleteImpact && (
+        <div className="p-3 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/30 text-sm text-[var(--status-danger)] flex items-center justify-between">
+          <span>{deleteError}</span>
+          <button type="button" onClick={() => setDeleteError(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -447,6 +501,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   {isAr ? 'إضافة' : 'Add'}
                 </button>
               </div>
+              {seriesList.length > 0 && (
+                <div className="pt-2 flex flex-wrap gap-1.5">
+                  {seriesList.map((s) => (
+                    <span
+                      key={s.id}
+                      className="inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                    >
+                      <span>{s.title}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSeries(s.id)}
+                        title={isAr ? 'حذف السلسلة' : 'Delete series'}
+                        className="text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </form>
 
             <form onSubmit={handleCreateCollection} className="space-y-2 p-3 rounded-md bg-[var(--bg-subtle)]">
@@ -470,6 +544,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   {isAr ? 'إضافة' : 'Add'}
                 </button>
               </div>
+              {collections.length > 0 && (
+                <div className="pt-2 flex flex-wrap gap-1.5">
+                  {collections.map((c) => (
+                    <span
+                      key={c.id}
+                      className="inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                    >
+                      <span>{c.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCollection(c.id)}
+                        title={isAr ? 'حذف المجلد' : 'Delete collection'}
+                        className="text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </form>
           </div>
         )}
@@ -931,10 +1025,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               </p>
             )}
 
+            {deleteError && (
+              <div className="p-3 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/30 text-xs text-[var(--status-danger)]">
+                {deleteError}
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
               <button
                 type="button"
-                onClick={() => setDeleteImpact(null)}
+                onClick={() => {
+                  setDeleteImpact(null);
+                  setDeleteError(null);
+                }}
                 className="px-4 py-2 text-xs font-medium rounded-md border border-[var(--border-subtle)] cursor-pointer"
               >
                 {isAr ? 'تراجع' : 'Cancel'}

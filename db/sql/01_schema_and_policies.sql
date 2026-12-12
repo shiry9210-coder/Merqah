@@ -1365,6 +1365,11 @@ BEGIN
     END LOOP;
   END IF;
 
+  -- Clear ingestion_jobs first so ai_operations' ON DELETE SET NULL (job_id) runs
+  -- before sources' ON DELETE SET NULL (source_id), preserving CHECK (job_id IS NULL OR source_id IS NOT NULL).
+  DELETE FROM ingestion_jobs
+    WHERE owner_id = v_owner_id AND source_id = p_source_id;
+
   DELETE FROM sources
     WHERE owner_id = v_owner_id AND id = p_source_id;
 

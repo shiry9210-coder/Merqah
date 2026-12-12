@@ -1210,6 +1210,23 @@ router.delete('/topics/edges/:id', requireAuth, async (req: AuthenticatedRequest
   }
 });
 
+router.delete(
+  '/topics/edges/:edgeId/evidence/:chunkId',
+  requireAuth,
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await mirqahStore.deleteTopicEdgeEvidence(
+        req.verifiedUserId!,
+        String(req.params.edgeId),
+        String(req.params.chunkId)
+      );
+      res.json({ deleted: true, ...result });
+    } catch (err) {
+      handleError(err, res);
+    }
+  }
+);
+
 router.get('/graph', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     res.json(await mirqahStore.getKnowledgeGraph(req.verifiedUserId!));

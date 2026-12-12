@@ -169,12 +169,50 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
   };
 
   const handleDeleteEdge = async (edgeId: string) => {
-    await apiRequest(`/api/topics/edges/${edgeId}`, { method: 'DELETE' });
-    setSelectedEdge(null);
-    await loadAll();
-    if (selectedTopicId) {
-      const refreshed = await apiRequest<typeof topicDetail>(`/api/topics/${selectedTopicId}`);
-      setTopicDetail(refreshed);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/topics/edges/${edgeId}`, { method: 'DELETE' });
+      setSelectedEdge(null);
+      setFeedback(isAr ? 'تم حذف العلاقة وأدلتها بنجاح.' : 'Edge and its evidence deleted.');
+      await loadAll();
+      if (selectedTopicId) {
+        const refreshed = await apiRequest<typeof topicDetail>(`/api/topics/${selectedTopicId}`);
+        setTopicDetail(refreshed);
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : isAr ? 'تعذر حذف العلاقة' : 'Could not delete edge');
+    }
+  };
+
+  const handleDeleteEvidence = async (edgeId: string, chunkId: string) => {
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ deleted: boolean; edgeDeleted: boolean; remainingEvidenceCount: number }>(
+        `/api/topics/edges/${edgeId}/evidence/${chunkId}`,
+        { method: 'DELETE' }
+      );
+      if (res.edgeDeleted) {
+        setSelectedEdge(null);
+        setFeedback(
+          isAr
+            ? 'كان هذا الدليل الوحيد للعلاقة، لذا تم حذف الدليل وتنظيف العلاقة ذريًا.'
+            : 'Sole evidence removed; edge cleaned up atomically.'
+        );
+      } else {
+        setSelectedEdge((prev) =>
+          prev && prev.id === edgeId
+            ? { ...prev, evidence: (prev.evidence ?? []).filter((e) => e.chunkId !== chunkId) }
+            : prev
+        );
+        setFeedback(isAr ? 'تم حذف الدليل من العلاقة بنجاح.' : 'Evidence removed from edge.');
+      }
+      await loadAll();
+      if (selectedTopicId) {
+        const refreshed = await apiRequest<typeof topicDetail>(`/api/topics/${selectedTopicId}`);
+        setTopicDetail(refreshed);
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : isAr ? 'تعذر حذف الدليل' : 'Could not delete evidence');
     }
   };
 
@@ -785,13 +823,31 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
                       key={ev.chunkId}
                       className="p-3 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-1.5"
                     >
-                      <button
-                        type="button"
-                        onClick={() => onOpenSource(ev.sourceId)}
-                        className="text-xs font-semibold text-[var(--accent-emerald)] hover:underline text-start cursor-pointer"
-                      >
-                        {ev.sourceTitle} · <span className="font-mono-num">{ev.locatorDisplay}</span>
-                      </button>
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenSource(ev.sourceId)}
+                          className="text-xs font-semibold text-[var(--accent-emerald)] hover:underline text-start cursor-pointer"
+                        >
+                          {ev.sourceTitle} · <span className="font-mono-num">{ev.locatorDisplay}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteEvidence(selectedEdge.id, ev.chunkId)}
+                          title={
+                            (selectedEdge.evidence?.length ?? 0) <= 1
+                              ? isAr
+                                ? 'حذف الدليل الوحيد والعلاقة'
+                                : 'Delete sole evidence and edge'
+                              : isAr
+                                ? 'حذف هذا الدليل'
+                                : 'Remove this evidence'
+                          }
+                          className="p-1 text-[var(--ink-muted)] hover:text-[var(--status-danger)] cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                       <p className="font-quote text-sm leading-relaxed text-[var(--ink-primary)]">
                         {ev.originalText}
                       </p>

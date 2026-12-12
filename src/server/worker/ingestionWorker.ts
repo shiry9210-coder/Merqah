@@ -39,7 +39,11 @@ export async function processNextAvailableJobs(maxJobs = 5): Promise<number> {
       const job = await mirqahStore.claimNextIngestionJob(WORKER_ID, leaseSeconds);
       if (!job || !job.leaseToken) break;
       processed += 1;
-      await runJobPipeline(job.ownerId, job.id, job.sourceId, job.leaseToken, job.currentStage);
+      try {
+        await runJobPipeline(job.ownerId, job.id, job.sourceId, job.leaseToken, job.currentStage);
+      } catch (err) {
+        console.error('Mirqah worker job pipeline error:', err instanceof Error ? err.message : err);
+      }
     }
   } finally {
     isRunningLoop = false;
@@ -450,8 +454,12 @@ async function runJobPipeline(
     }
 
     const msg = err instanceof Error ? err.message : 'خطأ غير متوقع أثناء معالجة المصدر';
-    await mirqahStore.updateSource(ownerId, sourceId, { processingStatus: 'failed' }, 'system_worker');
-    await mirqahStore.finalizeIngestionTurn(ownerId, jobId, leaseToken, 'failed', msg);
+    await mirqahStore
+      .updateSource(ownerId, sourceId, { processingStatus: 'failed' }, 'system_worker')
+      .catch(() => {});
+    await mirqahStore
+      .finalizeIngestionTurn(ownerId, jobId, leaseToken, 'failed', msg)
+      .catch(() => {});
   }
 }
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Play, Pause, RotateCcw, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Play, Pause, RotateCcw, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { JOB_STATUS_LABELS, STAGE_LABELS } from '../i18n/messages';
 import type { IngestionJob, Locale } from '../shared/types';
@@ -21,6 +21,8 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const [runningWorker, setRunningWorker] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteSourceId, setConfirmDeleteSourceId] = useState<string | null>(null);
+  const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null);
 
   const loadJobs = async () => {
     setLoading(true);
@@ -63,6 +65,23 @@ export const QueueView: React.FC<QueueViewProps> = ({
       await onRefreshGlobal();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء');
+    }
+  };
+
+  const handleDeleteSourceFromQueue = async (sourceId: string) => {
+    setDeletingSourceId(sourceId);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/library/sources/${sourceId}`, { method: 'DELETE' });
+      setConfirmDeleteSourceId(null);
+      setNotice(isAr ? 'تم حذف المصدر ومهمة معالجته بنجاح.' : 'Source and its job deleted cleanly.');
+      await loadJobs();
+      await onRefreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : isAr ? 'تعذر حذف المصدر' : 'Delete failed');
+    } finally {
+      setDeletingSourceId(null);
     }
   };
 
@@ -232,6 +251,40 @@ export const QueueView: React.FC<QueueViewProps> = ({
                       >
                         <RotateCcw className="w-3 h-3" />
                         {isAr ? 'إعادة معالجة' : 'Re-run'}
+                      </button>
+                    )}
+                    {confirmDeleteSourceId === job.sourceId ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={deletingSourceId === job.sourceId}
+                          onClick={() => void handleDeleteSourceFromQueue(job.sourceId)}
+                          className="px-2.5 py-1 text-xs rounded bg-[var(--status-danger)] text-white disabled:opacity-60 cursor-pointer"
+                        >
+                          {deletingSourceId === job.sourceId
+                            ? isAr
+                              ? 'جاري الحذف...'
+                              : 'Deleting...'
+                            : isAr
+                              ? 'تأكيد الحذف'
+                              : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSourceId(null)}
+                          className="px-2 py-1 text-xs rounded border border-[var(--border-subtle)] cursor-pointer"
+                        >
+                          {isAr ? 'تراجع' : 'Cancel'}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSourceId(job.sourceId)}
+                        className="px-2.5 py-1 text-xs rounded border border-[var(--status-danger)]/35 text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        {isAr ? 'حذف' : 'Delete'}
                       </button>
                     )}
                   </div>

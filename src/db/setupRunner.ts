@@ -158,6 +158,109 @@ ALTER TABLE source_chunks
   ADD COLUMN IF NOT EXISTS extraction_method TEXT NOT NULL DEFAULT 'text_layer' CHECK (extraction_method IN ('text_layer','page_image_ocr','manual'));
 `;
 
+export const DELETE_SOURCE_FN_UPGRADE_SQL = `
+CREATE OR REPLACE FUNCTION delete_source_with_edge_cleanup(p_source_id UUID)
+RETURNS TABLE (
+  deleted_source_id           UUID,
+  deleted_orphaned_edge_count INTEGER,
+  deleted_orphaned_edge_ids   UUID[],
+  source_audit_log_id         UUID
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_owner_id          UUID := app_current_user_id();
+  v_source_title      TEXT;
+  v_orphaned_edge_ids UUID[];
+  v_edge_id           UUID;
+  v_source_audit_id   UUID;
+BEGIN
+  IF v_owner_id IS NULL THEN
+    RAISE EXCEPTION 'app.current_user_id must be set before deleting a source'
+      USING ERRCODE = '42501';
+  END IF;
+
+  SELECT title INTO v_source_title
+    FROM sources
+    WHERE owner_id = v_owner_id AND id = p_source_id
+    FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Source % not found for current user', p_source_id
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  WITH candidate_edges AS (
+    SELECT te.id
+    FROM topic_edges te
+    WHERE te.owner_id = v_owner_id
+      AND EXISTS (
+        SELECT 1 FROM topic_edge_evidence ev
+        WHERE ev.owner_id = v_owner_id AND ev.edge_id = te.id AND ev.source_id = p_source_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM topic_edge_evidence ev2
+        WHERE ev2.owner_id = v_owner_id AND ev2.edge_id = te.id AND ev2.source_id <> p_source_id
+      )
+    FOR UPDATE
+  )
+  SELECT COALESCE(array_agg(id), ARRAY[]::uuid[])
+    INTO v_orphaned_edge_ids
+    FROM candidate_edges;
+
+  IF cardinality(v_orphaned_edge_ids) > 0 THEN
+    DELETE FROM topic_edges
+      WHERE owner_id = v_owner_id AND id = ANY(v_orphaned_edge_ids);
+
+    FOREACH v_edge_id IN ARRAY v_orphaned_edge_ids LOOP
+      PERFORM write_audit_log(
+        'user_session',
+        'topic_edge',
+        v_edge_id,
+        'delete',
+        jsonb_build_object(
+          'reason', 'sole_evidence_source_deleted',
+          'triggering_source_id', p_source_id,
+          'triggering_source_title', v_source_title
+        )
+      );
+    END LOOP;
+  END IF;
+
+  -- Clear ingestion_jobs first so ai_operations' ON DELETE SET NULL (job_id) runs
+  -- before sources' ON DELETE SET NULL (source_id), satisfying ai_operations_check.
+  DELETE FROM ingestion_jobs
+    WHERE owner_id = v_owner_id AND source_id = p_source_id;
+
+  DELETE FROM sources
+    WHERE owner_id = v_owner_id AND id = p_source_id;
+
+  v_source_audit_id := write_audit_log(
+    'user_session',
+    'source',
+    p_source_id,
+    'delete',
+    jsonb_build_object(
+      'title', v_source_title,
+      'deleted_orphaned_edge_count', cardinality(v_orphaned_edge_ids),
+      'deleted_orphaned_edge_ids', v_orphaned_edge_ids
+    )
+  );
+
+  RETURN QUERY SELECT
+    p_source_id,
+    cardinality(v_orphaned_edge_ids),
+    v_orphaned_edge_ids,
+    v_source_audit_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION delete_source_with_edge_cleanup(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION delete_source_with_edge_cleanup(UUID) TO mirqah_app;
+`;
+
 export async function ensureAuthLookupFunction(): Promise<void> {
   const adminUrl = process.env.DATABASE_URL?.trim();
   if (!adminUrl) return;
@@ -168,6 +271,7 @@ export async function ensureAuthLookupFunction(): Promise<void> {
     await client.query('SET LOCAL ROLE mirqah_migrator');
     await client.query(readSqlFile('04_auth_lookup_fn.sql'));
     await client.query(CHUNK_QUALITY_SCHEMA_SQL);
+    await client.query(DELETE_SOURCE_FN_UPGRADE_SQL);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -176,6 +280,18 @@ export async function ensureAuthLookupFunction(): Promise<void> {
     client.release();
     await pool.end().catch(() => {});
   }
+}
+
+let runtimeUpgradePromise: Promise<void> | null = null;
+
+export function ensureRuntimeSchemaUpgradesOnce(): Promise<void> {
+  if (!runtimeUpgradePromise) {
+    runtimeUpgradePromise = ensureAuthLookupFunction().catch((err) => {
+      runtimeUpgradePromise = null;
+      console.error('Mirqah runtime schema upgrade skipped:', err instanceof Error ? err.message : err);
+    });
+  }
+  return runtimeUpgradePromise;
 }
 
 export interface VerifyTestResult {

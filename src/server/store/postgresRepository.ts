@@ -1934,6 +1934,12 @@ export class PostgresMirqahStore {
     this.pendingJobPayloads.delete(sourceId);
     try {
       return await withUserTransaction(ownerId, 'app', async ({ client }) => {
+        // Clear ingestion_jobs first so ai_operations' ON DELETE SET NULL (job_id) runs
+        // before sources' ON DELETE SET NULL (source_id), preserving CHECK (job_id IS NULL OR source_id IS NOT NULL).
+        await client.query(
+          'DELETE FROM ingestion_jobs WHERE owner_id = app_current_user_id() AND source_id = $1::uuid',
+          [sourceId]
+        );
         const res = await client.query<{
           deleted_source_id: string;
           deleted_orphaned_edge_count: number;
@@ -2450,6 +2456,49 @@ export class PostgresMirqahStore {
         ['user_session', 'topic_edge', edgeId, 'delete', '{}']
       );
     });
+  }
+
+  public async deleteTopicEdgeEvidence(
+    ownerId: string,
+    edgeId: string,
+    chunkId: string
+  ): Promise<{ edgeDeleted: boolean; remainingEvidenceCount: number }> {
+    try {
+      return await withUserTransaction(ownerId, 'app', async ({ client }) => {
+        const evRows = await client.query<{ chunk_id: string }>(
+          'SELECT chunk_id FROM topic_edge_evidence WHERE owner_id = app_current_user_id() AND edge_id = $1::uuid FOR UPDATE',
+          [edgeId]
+        );
+        if (!evRows.rows.some((r) => String(r.chunk_id) === chunkId)) {
+          throw makeAppError('الدليل غير موجود في هذه العلاقة', 404);
+        }
+
+        if (evRows.rows.length <= 1) {
+          // Removing the sole evidence deletes the edge atomically so trg_edge_ev_require_on_upd_del stays satisfied.
+          await client.query(
+            'DELETE FROM topic_edges WHERE owner_id = app_current_user_id() AND id = $1::uuid',
+            [edgeId]
+          );
+          await client.query(
+            'SELECT write_audit_log($1, $2, $3::uuid, $4, $5::jsonb)',
+            ['user_session', 'topic_edge', edgeId, 'delete', JSON.stringify({ reason: 'last_evidence_removed', chunkId })]
+          );
+          return { edgeDeleted: true, remainingEvidenceCount: 0 };
+        }
+
+        await client.query(
+          'DELETE FROM topic_edge_evidence WHERE owner_id = app_current_user_id() AND edge_id = $1::uuid AND chunk_id = $2::uuid',
+          [edgeId, chunkId]
+        );
+        await client.query(
+          'SELECT write_audit_log($1, $2, $3::uuid, $4, $5::jsonb)',
+          ['user_session', 'topic_edge', edgeId, 'update', JSON.stringify({ action: 'evidence_removed', chunkId })]
+        );
+        return { edgeDeleted: false, remainingEvidenceCount: evRows.rows.length - 1 };
+      });
+    } catch (err) {
+      throw mapPgError(err);
+    }
   }
 
   public async getKnowledgeGraph(ownerId: string): Promise<{ nodes: TopicRecord[]; edges: TopicEdge[] }> {
